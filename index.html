@@ -1,0 +1,373 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+  <meta name="pillowfort:mobile-ready">
+  <title>レトロBASIC道場 - MSX BASIC 学習アプリ</title>
+  <link rel="stylesheet" href="src/styles.css">
+  
+</head>
+<body>
+  <div id="app" class="app-shell on-title">
+    <!-- Top Header Bar -->
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-badge">MSX</span>
+        <div class="brand-titles">
+          <h1 class="brand-title">レトロBASIC道場</h1>
+          <span class="brand-sub">インタラクティブ MSX BASIC 学習環境</span>
+        </div>
+      </div>
+
+      <div class="topbar-controls">
+        <div class="sample-quickbar" id="sample-quickbar" aria-label="サンプルプログラム"></div>
+        <button id="btn-bgm" class="top-btn" type="button" aria-pressed="true" title="MSX音声（PLAY・SOUND・BEEP・PSG・FM音源）と効果音のオン/オフ">
+          <span class="btn-icon">🔊</span> 音声: ON
+        </button>
+      </div>
+    </header>
+
+    <!-- Main Split-Screen Workspace (MSX Execution Screen First, Companion Frames Attached Around It) -->
+    <main class="workspace">
+      <!-- PRIMARY ANCHOR: MSX Execution Output Screen -->
+      <section class="pane pane-output" id="pane-output" aria-label="MSX 実行画面">
+        <div class="pane-header output-header">
+          <div class="pane-title-group">
+            <span id="msx-led" class="msx-led led-ready"></span>
+            <h2 class="pane-title">MSX 実行画面</h2>
+            <span id="msx-screen-mode" class="mode-badge">SCREEN 1</span>
+            <span id="msx-gamepad-badge" class="gamepad-badge hidden" title="USBゲームパッド接続中（STICK 0/1・STRIG 0/1/3 対応）">🎮 PAD</span>
+          </div>
+          <div class="output-header-actions">
+            <button id="btn-fs-run" class="fs-only-btn fs-btn-run" type="button" title="プログラムを最初からリセットして実行">▶ 実行</button>
+            <button id="btn-fs-stop" class="fs-only-btn fs-btn-stop" type="button" title="プログラムを一時停止（もう一度押すと続きから再開）" disabled>⏸ 一時停止</button>
+            <button id="btn-fs-bgm" class="fs-only-btn top-btn" type="button" aria-pressed="true" title="MSX音声（PLAY・SOUND・BEEP・PSG・FM音源）と効果音のオン/オフ">🔊 音声: ON</button>
+            <span id="msx-run-status" class="run-status">READY</span>
+            <button id="btn-crisp-mode" class="output-crisp-btn" type="button" aria-pressed="false" title="出力方式を切替（標準2D ↔ 高画質）">表示: 標準2D</button>
+            <button id="btn-debug-log" class="output-debug-btn" type="button" aria-pressed="false" title="Z80 / BIOS / VDP デバッグログを開閉">🐛 デバッグ<span id="debug-log-badge" class="debug-badge hidden">0</span></button>
+            <button id="btn-popout" class="output-popout-btn" type="button" aria-pressed="false" title="MSX実行画面を別ウィンドウでリアルタイム表示（キー入力にも対応）" aria-label="MSX実行画面を別ウィンドウで開く">↗ 別窓</button>
+            <button id="btn-fullscreen" class="output-fs-btn" type="button" title="実行画面を全画面表示 (実行中はShift+ESCで戻る)" aria-label="実行画面を全画面表示">⛶ 全画面</button>
+          </div>
+        </div>
+
+        <div class="crt-frame" id="crt-frame">
+          <canvas id="msx-canvas" width="512" height="384" aria-label="MSX 出力スクリーン"></canvas>
+        </div>
+
+        <!-- Collapsible Z80 / BIOS / VDP Debug Log Panel -->
+        <div id="debug-log-panel" class="debug-log-panel hidden" role="region" aria-label="Z80 / BIOS デバッグログ">
+          <div class="debug-log-head">
+            <div class="debug-log-title-group">
+              <span class="debug-log-title">🐛 Z80 / BIOS デバッグログ</span>
+              <span id="debug-log-summary" class="debug-log-summary">0件</span>
+            </div>
+            <div class="debug-log-actions">
+              <button id="btn-debug-copy" class="debug-log-btn debug-btn-copy" type="button" title="すべてのデバッグログをクリップボードへコピー">📋 コピー</button>
+              <button id="btn-debug-clear" class="debug-log-btn debug-btn-clear" type="button" title="デバッグログを消去">クリア</button>
+              <button id="btn-debug-close" class="debug-log-btn debug-btn-close" type="button" aria-label="デバッグログを閉じる">✕</button>
+            </div>
+          </div>
+          <div id="debug-log-list" class="debug-log-list" aria-live="polite">
+            <div class="debug-log-empty">ログはまだありません。BLOAD / USR / CALL / Z80 アセンブリを実行すると、BIOS呼出・未実装命令・VDP/VRAM操作がここに記録されます。</div>
+          </div>
+        </div>
+
+        <!-- Interactive INPUT Bar (shown prominently when INPUT is waiting) -->
+        <form id="msx-input-form" class="msx-input-bar" autocomplete="off">
+          <span id="msx-input-label" class="msx-input-label">INPUT &gt;</span>
+          <input id="msx-input-field" class="msx-input-field" type="text" placeholder="INPUT実行時にここへ入力してEnter" disabled>
+          <button id="msx-input-submit" class="msx-input-btn" type="submit" disabled>送信</button>
+        </form>
+      </section>
+
+      <!-- COMPANION FRAME 1 (LEFT): MSX BASIC & Z80 ASM Code Editor -->
+      <section class="pane pane-left" id="pane-editor" aria-label="MSX BASIC / Z80 ASM エディタ">
+        <div class="pane-header msx-header">
+          <div class="pane-title-group">
+            <span class="pane-dot"></span>
+            <div class="editor-tabs" role="tablist" aria-label="エディタ切り替え">
+              <button id="tab-basic" class="editor-tab active" data-editor-tab="basic" type="button" role="tab" aria-selected="true">BASIC</button>
+              <button id="tab-asm" class="editor-tab" data-editor-tab="asm" type="button" role="tab" aria-selected="false">ASM<span id="asm-tab-dot" class="asm-tab-dot hidden" aria-hidden="true"></span></button>
+              <button id="tab-dat" class="editor-tab" data-editor-tab="dat" type="button" role="tab" aria-selected="false">DAT<span id="dat-tab-count" class="dat-tab-count hidden" aria-hidden="true">0</span></button>
+            </div>
+            <span id="editor-status-badge" class="status-pill status-ok">行番号OK</span>
+            <span id="asm-status-badge" class="status-pill status-asm-idle hidden">ASM 未入力</span>
+            <span id="dat-status-badge" class="status-pill status-asm-idle hidden">DAT 未選択</span>
+          </div>
+          <label id="auto-renum-wrap" class="auto-renum-toggle" title="挿入や貼り付け時に行番号の重複や順番の矛盾を自動修正します">
+            <input type="checkbox" id="chk-auto-renum" checked>
+            <span>自動行番号整理</span>
+          </label>
+        </div>
+
+        <!-- Primary Action Toolbar -->
+        <div class="editor-toolbar">
+          <button id="btn-run" class="action-btn btn-run" type="button" title="プログラムを最初からリセットして実行">▶ 実行 (RUN)</button>
+          <button id="btn-stop" class="action-btn btn-stop" type="button" title="プログラムを一時停止（もう一度押すと続きから再開）" disabled>⏸ 一時停止 (PAUSE)</button>
+          <button id="btn-renum" class="action-btn btn-renum basic-only-ctrl" type="button" title="行番号を10,20,30...に整理しGOTO/GOSUB先も自動修正">⇅ 行番号整理</button>
+          <button id="btn-color-code" class="action-btn btn-toggle" type="button" aria-pressed="false" title="役割ごと・ジャンプ先関係で色分け表示（BASIC / ASM / DATプログラム対応）">🎨 関連色分け</button>
+          <button id="btn-node-view" class="action-btn btn-toggle" type="button" aria-pressed="false" title="役割ごとのノードカードに分割し、クリックして直接編集（BASIC / ASM / DATプログラム対応）">🧩 ノード表示</button>
+          <button id="btn-asm-sample" class="action-btn btn-renum asm-only-ctrl hidden" type="button" title="Z80アセンブリのサンプルコードを挿入します">🧪 ASMサンプル</button>
+          <button id="btn-load" class="action-btn btn-file" type="button" title="パソコンから .zip / .lzh / .dsk / .bas / .asm / .txt ファイルを読み込み（複数選択可）">読込</button>
+          <button id="btn-save" class="action-btn btn-file" type="button" title="現在のタブのファイル(.bas/.asm/.dat)を仮想ディスク＆PCへ保存">保存</button>
+          <button id="btn-save-zip" class="action-btn btn-zip" type="button" title="BASIC・ASM・アセンブル済み.BIN・仮想ディスク内ファイルをまとめてPCのローカルHDDへZIP保存">📦 ZIP保存</button>
+          <button id="btn-bindisk" class="action-btn btn-bindisk" type="button" title="ZIP / LZH / DSK ディスクイメージや複数ファイル(.bas/.bin/.dat)を仮想ディスクで管理">💾 仮想ディスク</button>
+          <button id="btn-copy" class="action-btn btn-util code-only-ctrl" type="button">コピー</button>
+          <button id="btn-paste" class="action-btn btn-util code-only-ctrl" type="button">貼り付け</button>
+          <button id="btn-clear" class="action-btn btn-danger code-only-ctrl" type="button">クリア</button>
+          <input id="file-load-input" type="file" accept=".zip,.lzh,.dsk,.bas,.asm,.z80,.s,.txt,.bin,.rom,.dat,application/zip,application/x-lzh-compressed,text/plain,application/octet-stream" multiple hidden>
+          <input id="bindisk-file-input" type="file" accept=".zip,.lzh,.dsk,.bin,.rom,.dat,.bas,.asm,.z80,.txt,application/zip,application/x-lzh-compressed,application/octet-stream,text/plain" multiple hidden>
+        </div>
+
+        <!-- Command Selector Palette (BASIC tab only) -->
+        <div id="palette-section" class="palette-section">
+          <div class="palette-header">
+            <span class="palette-label">コマンドを選んで挿入（クリックで解説表示・ダブルクリック/＋で挿入）</span>
+            <div class="palette-cats" id="palette-cats"></div>
+          </div>
+          <div class="palette-chips" id="palette-chips"></div>
+        </div>
+
+        <!-- Z80 Assembler Info Bar (ASM tab only) -->
+        <div id="asm-info-bar" class="asm-info-bar hidden">
+          <span class="asm-info-text">
+            <strong>Z80 アセンブラ</strong>（<code>ORG</code> / <code>EQU</code> / <code>DB</code> / <code>DW</code> / <code>DS</code> 対応）— カーソル行のZ80命令・MSX BIOSを右上でリアルタイム解説！
+          </span>
+        </div>
+
+        <!-- Color-Coding Legend Bar (shown when 関連色分け is active on BASIC or ASM tab) -->
+        <div id="color-legend" class="color-legend hidden" aria-label="関連性色分けの凡例"></div>
+
+        <!-- BASIC Code Editor Area -->
+        <div id="editor-container" class="editor-container">
+          <div id="line-gutter" class="line-gutter" aria-hidden="true"></div>
+          <div class="editor-stage">
+            <div id="editor-highlight-layer" class="editor-highlight-layer" aria-hidden="true"></div>
+            <textarea id="code-editor" class="code-editor" spellcheck="false" autocapitalize="off" autocomplete="off" autocorrect="off" placeholder="10 CLS
+20 PRINT &quot;HELLO MSX!&quot;" aria-label="MSX BASIC コード入力欄"></textarea>
+          </div>
+        </div>
+
+        <!-- Role-Based Node View Area (shown when ノード表示 is active on BASIC or ASM tab) -->
+        <div id="node-view-container" class="node-view-container hidden" aria-label="役割別ノードエディタ"></div>
+
+        <!-- Z80 ASM Code Editor Area (shown when ASM tab is active) -->
+        <div id="asm-editor-container" class="editor-container asm-editor-container hidden">
+          <div id="asm-line-gutter" class="line-gutter asm-line-gutter" aria-hidden="true"></div>
+          <div class="editor-stage asm-editor-stage">
+            <div id="asm-editor-highlight-layer" class="editor-highlight-layer" aria-hidden="true"></div>
+            <textarea id="asm-editor" class="code-editor asm-code-editor" spellcheck="false" autocapitalize="off" autocomplete="off" autocorrect="off" placeholder="; MSXpen などの Z80 アセンブリコードを貼り付け (Ctrl+V)
+        ORG &amp;HC000
+CHPUT   EQU &amp;H00A2
+
+START:  LD HL, MSG
+LOOP:   LD A, (HL)
+        OR A
+        RET Z
+        CALL CHPUT
+        INC HL
+        JR LOOP
+
+MSG:    DB &quot;HELLO Z80!&quot;, 13, 10, 0" aria-label="Z80 アセンブリコード入力欄"></textarea>
+          </div>
+        </div>
+
+        <!-- DAT / Virtual Disk File Viewer & Hex/Text Editor (shown when DAT tab is active) -->
+        <div id="dat-editor-container" class="dat-editor-container hidden" aria-label="仮想ディスクファイル閲覧・編集エディタ">
+          <div class="dat-toolbar">
+            <div class="dat-toolbar-row">
+              <label class="dat-select-label" for="dat-file-select">ファイル:</label>
+              <select id="dat-file-select" class="dat-file-select" aria-label="仮想ディスク内ファイル選択"></select>
+              <div class="dat-mode-switch" role="group" aria-label="表示形式切替">
+                <button id="dat-mode-hex" class="dat-mode-btn active" type="button" aria-pressed="true" title="16進ダンプ＋ASCII表示で1バイト単位に編集">HEX (16進)</button>
+                <button id="dat-mode-text" class="dat-mode-btn" type="button" aria-pressed="false" title="テキスト形式で内容を閲覧・編集">テキスト</button>
+              </div>
+              <div class="dat-edit-actions">
+                <button id="dat-btn-save" class="dat-save-btn" type="button" disabled title="編集内容を仮想ディスクへ保存・反映します (Ctrl+S)">💾 仮想ディスクへ反映</button>
+                <button id="dat-btn-revert" class="dat-revert-btn" type="button" disabled title="未保存の変更を取り消して元に戻します">↩ 元に戻す</button>
+              </div>
+            </div>
+            <div id="dat-file-chips" class="dat-file-chips" aria-label="仮想ディスクファイル一覧"></div>
+          </div>
+
+          <div id="dat-meta-bar" class="dat-meta-bar hidden"></div>
+
+          <div id="dat-empty-state" class="dat-empty-state">
+            <div class="dat-empty-icon">📂</div>
+            <div class="dat-empty-title">仮想ディスクにファイルがありません</div>
+            <p class="dat-empty-desc">
+              <code>.zip</code> / <code>.lzh</code> / <code>.dsk</code> や <code>.dat</code> / <code>.map</code> / <code>.bin</code> / <code>.bas</code> を読み込むと、<br>
+              ここで中身を <strong>HEX (16進ダンプ＋ASCII)</strong> や <strong>テキスト</strong> 形式で閲覧・書き換えできます。
+            </p>
+            <div class="dat-empty-actions">
+              <button id="dat-empty-open-disk" class="action-btn btn-run" type="button">💾 仮想ディスクを開く</button>
+              <button id="dat-empty-demo-bin" class="action-btn btn-renum" type="button">🧪 テスト用 DEMO.BIN を作成</button>
+            </div>
+          </div>
+
+          <div id="dat-hex-wrap" class="dat-hex-wrap hidden">
+            <div class="dat-hex-controls">
+              <div class="dat-pager">
+                <button id="dat-btn-prev" class="dat-page-btn" type="button" disabled>◀ 前</button>
+                <span id="dat-page-info" class="dat-page-info">1 / 1 ページ</span>
+                <button id="dat-btn-next" class="dat-page-btn" type="button" disabled>次 ▶</button>
+              </div>
+              <div class="dat-jump-box">
+                <label class="dat-jump-label" for="dat-jump-input">移動 &amp;H</label>
+                <input id="dat-jump-input" class="dat-jump-input" type="text" maxlength="6" placeholder="0000" aria-label="移動先16進オフセット">
+                <button id="dat-jump-go" class="dat-page-btn" type="button">移動</button>
+              </div>
+            </div>
+            <div id="dat-hex-body" class="dat-hex-body" role="grid" aria-label="16進バイトエディタ"></div>
+            <div id="dat-inspector" class="dat-inspector">オフセット: &amp;H0000</div>
+          </div>
+
+          <div id="dat-text-wrap" class="dat-text-wrap hidden">
+            <div id="dat-color-legend" class="color-legend hidden" aria-label="DAT 関連性色分けの凡例"></div>
+            <div id="dat-text-editor-container" class="editor-container dat-text-editor-container">
+              <div id="dat-line-gutter" class="line-gutter" aria-hidden="true"></div>
+              <div class="editor-stage dat-editor-stage">
+                <div id="dat-highlight-layer" class="editor-highlight-layer" aria-hidden="true"></div>
+                <textarea id="dat-text-editor" class="code-editor dat-text-editor" spellcheck="false" autocapitalize="off" autocomplete="off" autocorrect="off" aria-label="仮想ディスクファイル テキスト編集欄"></textarea>
+              </div>
+            </div>
+            <div id="dat-node-view" class="node-view-container hidden" aria-label="DAT 役割別ノードエディタ"></div>
+            <div id="dat-text-stats" class="dat-inspector">0行 · 0 B</div>
+          </div>
+        </div>
+
+        <!-- Z80 Assemble Error Panel -->
+        <div id="asm-error-panel" class="asm-error-panel hidden" role="region" aria-label="アセンブルエラー一覧">
+          <div class="asm-error-head">
+            <span id="asm-error-title" class="asm-error-title">⚠ Z80 アセンブルエラー</span>
+            <button id="btn-asm-error-close" class="autofix-close-btn" type="button" aria-label="エラー表示を閉じる">✕</button>
+          </div>
+          <ul id="asm-error-list" class="asm-error-list"></ul>
+        </div>
+
+        <!-- Auto-Fix Correction Log Panel (shown when syntax/runtime errors are auto-repaired) -->
+        <div id="autofix-panel" class="autofix-panel hidden" role="region" aria-label="自動訂正ログ">
+          <div class="autofix-head">
+            <span id="autofix-title" class="autofix-title">🔧 自動訂正して実行しました</span>
+            <div class="autofix-actions">
+              <button id="btn-autofix-apply" class="autofix-apply-btn" type="button" title="訂正後のコードをエディタに反映します">エディタに反映</button>
+              <button id="btn-autofix-close" class="autofix-close-btn" type="button" aria-label="自動訂正ログを閉じる">✕</button>
+            </div>
+          </div>
+          <ul id="autofix-list" class="autofix-list"></ul>
+        </div>
+
+        <!-- Toast / Feedback Bar -->
+        <div id="editor-toast" class="editor-toast" role="status" aria-live="polite">
+          ヒント: コマンドをクリックで解説、＋で挿入 ／ Ctrl+Z(戻る)・Ctrl+Y(やり直し)・Ctrl+V(貼付)
+        </div>
+      </section>
+
+      <!-- COMPANION FRAME 2 (TOP-RIGHT): Command Explanation & Learning Guide -->
+      <section class="pane pane-guide" id="pane-guide" aria-label="コマンド解説と学習ガイド">
+        <div class="pane-header guide-header">
+          <div class="pane-title-group">
+            <span class="pane-dot dot-guide"></span>
+            <h2 class="pane-title">コマンド解説・ガイド</h2>
+          </div>
+          <div class="guide-tabs" role="tablist">
+            <button class="guide-tab active" data-tab="doc" type="button" role="tab" aria-selected="true">解説</button>
+            <button class="guide-tab" data-tab="samples" type="button" role="tab" aria-selected="false">レッスン</button>
+            <button class="guide-tab" data-tab="colors" type="button" role="tab" aria-selected="false">色コード</button>
+          </div>
+        </div>
+
+        <div class="guide-body" id="guide-body">
+          <!-- Populated dynamically by src/main.ts -->
+        </div>
+      </section>
+    </main>
+
+    <!-- Paste Modal Fallback (for sandboxed iframes where clipboard.readText is blocked) -->
+    <div id="paste-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="paste-modal-title">
+      <div class="modal-card">
+        <div class="modal-head">
+          <h3 id="paste-modal-title">プログラムの貼り付け</h3>
+          <button id="paste-modal-close" class="modal-close" type="button" aria-label="閉じる">✕</button>
+        </div>
+        <p class="modal-desc">下にBASICコードを貼り付けてください。行番号の重複や飛び番は自動で矛盾なく整理されます。</p>
+        <textarea id="paste-modal-text" class="paste-textarea" placeholder="ここにBASICコードを貼り付け (Ctrl+V / Cmd+V)"></textarea>
+        <div class="modal-actions">
+          <button id="paste-btn-append" class="action-btn btn-renum" type="button">末尾に追加 (自動整理)</button>
+          <button id="paste-btn-replace" class="action-btn btn-run" type="button">全体を置き換え (自動整理)</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Virtual Disk (.ZIP / .LZH / .DSK / .BAS / .BIN Multi-File Manager) Modal -->
+    <div id="bindisk-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="bindisk-modal-title">
+      <div class="modal-card bindisk-modal-card">
+        <div class="modal-head">
+          <h3 id="bindisk-modal-title">💾 仮想ディスク (.ZIP / .LZH / .DSK / 複数ファイル管理)</h3>
+          <button id="bindisk-modal-close" class="modal-close" type="button" aria-label="閉じる">✕</button>
+        </div>
+        <p class="modal-desc">
+          MSX プログラムの <strong>.zip / .lzh / .dsk</strong>（フロッピーイメージ・.dsk入りZIP含む）や、複数ファイル（<code>.bas</code> / <code>.bin</code> / <code>.dat</code> 等）をまとめて読み込みます。<code>BLOAD</code>・<code>LOAD</code>・<code>RUN "FILE.BAS"</code>・<code>MERGE</code>・<code>OPEN</code> に対応しています。
+        </p>
+
+        <div id="bindisk-dropzone" class="bindisk-dropzone" tabindex="0" role="button" aria-label=".zip / .lzh / .dsk や .bas / .bin / .dat ファイルをドラッグ＆ドロップまたはクリックして選択">
+          <div class="bindisk-drop-icon">📦</div>
+          <div class="bindisk-drop-text">ここに <strong>.zip / .lzh / .dsk</strong> や <strong>.bas / .bin / .dat</strong> ファイルをドラッグ＆ドロップ</div>
+          <button id="btn-bindisk-upload" class="action-btn btn-run" type="button">ファイルを選択 (.ZIP / .LZH / .DSK / .BAS / .BIN)</button>
+        </div>
+
+        <div class="bindisk-list-head">
+          <span>仮想ディスク内のファイル</span>
+          <span id="bindisk-count-label" class="bindisk-count-label">0件</span>
+        </div>
+        <div id="bindisk-list" class="bindisk-list" aria-live="polite"></div>
+
+        <div class="modal-actions bindisk-modal-actions">
+          <button id="btn-bindisk-demo" class="action-btn btn-renum" type="button" title="Z80マシン語の動作確認用サンプル DEMO.BIN を仮想ディスクに作成します">🧪 テスト用 DEMO.BIN を作成</button>
+          <div class="bindisk-modal-right-actions">
+            <button id="btn-bindisk-clear" class="action-btn btn-danger bindisk-clear-btn" type="button" title="仮想ディスク内のファイルをすべて削除します" disabled>🗑 すべてクリア</button>
+            <button id="btn-bindisk-done" class="action-btn btn-util" type="button">閉じる</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Global Drag-and-Drop Overlay -->
+    <div id="global-drop-overlay" class="global-drop-overlay hidden" aria-hidden="true">
+      <div class="global-drop-card">
+        <div class="global-drop-icon">📦</div>
+        <div class="global-drop-title">ここにドロップして読み込み＆自動起動</div>
+        <div class="global-drop-sub">
+          <strong>.zip / .lzh / .dsk</strong>（.dsk入りアーカイブ展開＆自動起動）や<br>
+          <strong>.bas / .bin / .dat</strong> ファイルの一括読み込みに対応しています
+        </div>
+      </div>
+    </div>
+
+    <!-- Retro MSX Boot / Start Overlay -->
+    <div id="title-overlay" class="title-overlay" role="dialog" aria-modal="true" aria-label="レトロBASIC道場 スタート画面">
+      <div class="boot-screen">
+        <div class="boot-logo-row">
+          <span class="boot-msx-logo">MSX</span>
+          <span class="boot-version">BASIC 1.0〜4.1 全対応</span>
+        </div>
+        <h2 class="boot-title">レトロBASIC道場</h2>
+        <p class="boot-lead">
+          左でコードを書いて、右上でコマンドを学び、右下で即実行！<br>
+          MSX BASIC 1.0〜4.1（turbo R）全対応・構文エラー自動訂正起動つき。
+        </p>
+        <div class="boot-features">
+          <span class="boot-chip">エラー自動訂正＆予測起動</span>
+          <span class="boot-chip">BASIC 1.0〜4.1 全対応</span>
+          <span class="boot-chip">SCREEN 0〜12 &amp; MML音</span>
+        </div>
+        <button id="btn-start-app" class="boot-start-btn" type="button">▶ はじめる (START)</button>
+        <p class="boot-hint">クリックまたは Enter / Space キーで開始</p>
+      </div>
+    </div>
+  </div>
+
+  <script src="dist/bundle.js"></script>
+</body>
+</html>

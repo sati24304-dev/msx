@@ -1,0 +1,488 @@
+import {
+  decodeMsx8BitBytes,
+  detokenizeMsxBasic,
+  isLikelyShiftJisBytes,
+  isTokenizedBasic,
+} from './basicDetokenizer';
+
+export type VirtualFileKind = 'bin' | 'bas' | 'text' | 'data';
+
+export interface VirtualBinFile {
+  name: string;
+  relativePath?: string;
+  fileKind: VirtualFileKind;
+  bytes: Uint8Array;
+  hasMsxHeader: boolean;
+  startAddr: number;
+  endAddr: number;
+  execAddr: number;
+  payloadOffset: number;
+  payloadLength: number;
+}
+
+export const DEFAULT_RAW_LOAD_ADDR = 0xc000;
+
+/**
+ * Normalizes an MSX filename (strips optional drive prefix like "A:" or "CAS:",
+ * directory prefixes, quotes, spaces around the dot such as "GAME    .BAS",
+ * and converts to uppercase).
+ */
+export function normalizeBinFilename(rawName: string): string {
+  let s = rawName.trim().replace(/^["']|["']$/g, '').trim();
+  const colonIdx = s.indexOf(':');
+  if (colonIdx >= 0 && colonIdx <= 4) {
+    s = s.slice(colonIdx + 1);
+  }
+  const slashIdx = Math.max(s.lastIndexOf('/'), s.lastIndexOf('\\'));
+  if (slashIdx >= 0) {
+    s = s.slice(slashIdx + 1);
+  }
+  s = s.trim().toUpperCase();
+  const dotIdx = s.lastIndexOf('.');
+  if (dotIdx >= 0) {
+    const base = s.slice(0, dotIdx).trim();
+    const ext = s.slice(dotIdx + 1).trim();
+    return ext ? `${base}.${ext}` : base;
+  }
+  return s;
+}
+
+/**
+ * Truncates a normalized filename to MSX-DOS FAT 8.3 length (e.g. "OPENING12.BAS" -> "OPENING1.BAS").
+ */
+export function toFat83Filename(normalizedName: string): string {
+  const dotIdx = normalizedName.lastIndexOf('.');
+  if (dotIdx >= 0) {
+    const base = normalizedName.slice(0, dotIdx).trim().slice(0, 8).trim();
+    const ext = normalizedName.slice(dotIdx + 1).trim().slice(0, 3).trim();
+    return ext ? `${base}.${ext}` : base;
+  }
+  return normalizedName.trim().slice(0, 8).trim();
+}
+
+/**
+ * Decodes an MSX BASIC / text buffer into a UTF-16 JS string.
+ * Supports UTF-8 (with/without BOM) and Shift-JIS, truncates at the first
+ * MSX-DOS / CP/M EOF marker (0x1A), strips NUL padding, and normalizes line endings.
+ */
+export function decodeTextBuffer(data: ArrayBuffer | Uint8Array): string {
+  const rawBytes = data instanceof Uint8Array ? data : new Uint8Array(data);
+  // In MSX-DOS / CP/M ASCII files, the first 0x1A (Ctrl-Z) marks logical EOF;
+  // bytes after 0x1A are often NUL or leftover sector garbage.
+  const eofIdx = rawBytes.indexOf(0x1a);
+  const bytes = eofIdx >= 0 ? rawBytes.subarray(0, eofIdx) : rawBytes;
+
+  let text: string;
+
+  const hasUtf8Bom =
+    bytes.length >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf;
+
+  if (hasUtf8Bom) {
+    text = new TextDecoder('utf-8').decode(bytes);
+  } else {
+    try {
+      text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+    } catch {
+      if (isLikelyShiftJisBytes(bytes)) {
+        try {
+          text = new TextDecoder('shift_jis').decode(bytes);
+        } catch {
+          text = decodeMsx8BitBytes(bytes);
+        }
+      } else {
+        text = decodeMsx8BitBytes(bytes);
+      }
+    }
+  }
+
+  return text
+    .replace(/^\uFEFF/, '')
+    .replace(/\x00+/g, '')
+    .replace(/\r\n?/g, '\n');
+}
+
+/**
+ * Decodes an MSX BASIC program buffer, automatically detokenizing binary
+ * tokenized MSX-BASIC files (starting with 0xFF) into plain source text.
+ */
+export function decodeBasicBuffer(data: ArrayBuffer | Uint8Array): string {
+  const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
+  if (isTokenizedBasic(bytes)) {
+    const detokenized = detokenizeMsxBasic(bytes);
+    if (detokenized.trim().length > 0) {
+      return detokenized;
+    }
+  }
+  return decodeTextBuffer(bytes);
+}
+
+export function classifyVirtualFileKind(
+  normalizedName: string,
+  hasMsxHeader: boolean,
+  bytes?: Uint8Array
+): VirtualFileKind {
+  if (/\.(BAS|LDR)$/i.test(normalizedName)) return 'bas';
+  if (/\.(TXT|DOC|MD|NFO|ME)$/i.test(normalizedName)) return 'text';
+  if (
+    hasMsxHeader ||
+    /\.(BIN|ROM|SC[0-8A-C]|SR[5-8A-C]|GE[5-8A-C]|GRP|PIC|SPR|CHR|MUS|BGM|MGS|OVL|COM|OBJ|ML)$/i.test(
+      normalizedName
+    )
+  ) {
+    return 'bin';
+  }
+  // Recognize tokenized MSX-BASIC programs saved without a .BAS extension (e.g. extensionless or .PRG)
+  if (bytes && isTokenizedBasic(bytes)) {
+    return 'bas';
+  }
+  return 'data';
+}
+
+export function detectMsxScreenModeFromFilename(rawName: string): number | null {
+  const m = normalizeBinFilename(rawName).match(/\.(?:SC|SR|GE)([2-8A-C])$/i);
+  if (!m) return null;
+  const ch = m[1].toUpperCase();
+  if (ch === 'A') return 10;
+  if (ch === 'B') return 11;
+  if (ch === 'C') return 12;
+  return parseInt(ch, 10);
+}
+
+/**
+ * Parses an uploaded or extracted file buffer into a VirtualBinFile entry.
+ * Recognizes the standard MSX BSAVE/BLOAD 7-byte header:
+ *   [0]    = 0xFE (magic)
+ *   [1..2] = start address (little-endian uint16)
+ *   [3..4] = end address   (little-endian uint16)
+ *   [5..6] = exec address  (little-endian uint16)
+ *   [7..]  = raw machine code / data bytes
+ *
+ * Raw binaries and BASIC/data/text files without a 0xFE header are also accepted
+ * gracefully and stored on the virtual disk for BLOAD, LOAD, RUN, MERGE, and OPEN.
+ */
+export function parseBinFile(
+  rawName: string,
+  data: Uint8Array,
+  relativePath?: string
+): VirtualBinFile {
+  const name = normalizeBinFilename(rawName) || 'PROGRAM.BIN';
+  const bytes = new Uint8Array(data);
+  const isTextExt = /\.(BAS|LDR|TXT|DOC|MD|NFO|ME)$/i.test(name);
+
+  if (!isTextExt && bytes.length >= 7 && bytes[0] === 0xfe) {
+    const startAddr = bytes[1] | (bytes[2] << 8);
+    const endAddr = bytes[3] | (bytes[4] << 8);
+    const execAddr = bytes[5] | (bytes[6] << 8);
+    const available = bytes.length - 7;
+    const isMsxScreenExt = /\.(SC[0-8A-C]|SR[5-8A-C]|GE[5-8A-C])$/i.test(name);
+    const isExactRawVramSize =
+      bytes.length === 0x4000 ||
+      bytes.length === 0x8000 ||
+      bytes.length === 54272 ||
+      bytes.length === 0x10000;
+    const isWrapped64k = startAddr === 0x0000 && endAddr === 0x0000 && available >= 0x1000;
+    const expected = isWrapped64k
+      ? available
+      : endAddr >= startAddr
+        ? endAddr - startAddr + 1
+        : -1;
+    // Standard MSX BSAVE VRAM dumps (e.g. BSAVE "msx5.SCA",&H0000,&HFA9F,S) start at 0x0000
+    // with any execAddr (MSX BSAVE without 4th arg may leave non-zero execAddr), even when
+    // padded to a 64KB (0x10000) or 54272B disk container.
+    const isVramBsaveHeader =
+      (startAddr === 0x0000 && (endAddr >= 0x1000 || isWrapped64k)) ||
+      (isMsxScreenExt && expected >= 0x1000);
+    const plausibleHeader =
+      expected > 0 &&
+      (!isExactRawVramSize ||
+        isVramBsaveHeader ||
+        (expected <= available && expected >= available - 256));
+
+    if (plausibleHeader) {
+      const payloadLength = Math.min(available, expected);
+      return {
+        name,
+        relativePath,
+        fileKind: classifyVirtualFileKind(name, true),
+        bytes,
+        hasMsxHeader: true,
+        startAddr,
+        endAddr,
+        execAddr,
+        payloadOffset: 7,
+        payloadLength,
+      };
+    }
+  }
+
+  const startAddr = DEFAULT_RAW_LOAD_ADDR;
+  const endAddr = (startAddr + Math.max(0, bytes.length - 1)) & 0xffff;
+  return {
+    name,
+    relativePath,
+    fileKind: classifyVirtualFileKind(name, false, bytes),
+    bytes,
+    hasMsxHeader: false,
+    startAddr,
+    endAddr,
+    execAddr: startAddr,
+    payloadOffset: 0,
+    payloadLength: bytes.length,
+  };
+}
+
+/**
+ * Checks whether decoded text looks like a numbered MSX BASIC source program.
+ */
+export function looksLikeBasicSource(text: string): boolean {
+  const lines = text.split('\n').filter((l) => l.trim().length > 0);
+  if (lines.length === 0) return false;
+  let numbered = 0;
+  const sampleCount = Math.min(lines.length, 12);
+  for (let i = 0; i < sampleCount; i++) {
+    if (/^\s*\d{1,5}\s+\S/.test(lines[i])) {
+      numbered++;
+    }
+  }
+  return numbered >= Math.min(2, sampleCount);
+}
+
+const MAIN_BAS_PRIORITY: string[] = [
+  'AUTOEXEC.BAS',
+  'MAIN.BAS',
+  'START.BAS',
+  'BOOT.BAS',
+  'LOADER.BAS',
+  'LOAD.BAS',
+  'MENU.BAS',
+  'TITLE.BAS',
+  'OPENING.BAS',
+  'GAME.BAS',
+  'RUN.BAS',
+  'INIT.BAS',
+  'EXEC.BAS',
+  'DEMO.BAS',
+  'INDEX.BAS',
+  'PLAY.BAS',
+];
+
+const MAIN_BIN_PRIORITY: string[] = [
+  'AUTOEXEC.BIN',
+  'MAIN.BIN',
+  'START.BIN',
+  'BOOT.BIN',
+  'LOADER.BIN',
+  'GAME.BIN',
+  'RUN.BIN',
+  'TITLE.BIN',
+  'MENU.BIN',
+];
+
+const NON_CODE_DOC_RE = /^(README|READ_ME|MANUAL|LICENSE|LICENCE|HISTORY|CHANGELOG|DOC|DOCS|INFO|HOWTO)(\.|$)/i;
+
+/**
+ * Selects the most likely main MSX BASIC entry file from a batch of loaded/extracted files.
+ * Priority:
+ *  1. AUTOEXEC.BAS
+ *  2. MAIN.BAS / START.BAS / BOOT.BAS / LOADER.BAS / MENU.BAS / TITLE.BAS / OPENING.BAS / GAME.BAS / RUN.BAS / INIT.BAS
+ *  3. .BAS matching archiveBaseName (e.g. STAR.ZIP -> STAR.BAS)
+ *  4. Root .BAS loader containing RUN/LOAD/CHAIN/MERGE "..." that is not itself chained by another .BAS
+ *  5. Root .BAS loader containing BLOAD "..." that is not itself chained by another .BAS
+ *  6. Any .BAS loader containing RUN/LOAD/CHAIN/MERGE/BLOAD "..."
+ *  7. Largest non-empty .BAS file
+ *  8. Any .TXT file that looks like numbered MSX BASIC code (excluding README/MANUAL)
+ */
+export function selectMainBasicFile(
+  files: VirtualBinFile[],
+  archiveBaseName?: string
+): VirtualBinFile | null {
+  const allBasFiles = files.filter((f) => f.fileKind === 'bas');
+
+  if (allBasFiles.length > 0) {
+    const decodedMap = new Map<VirtualBinFile, string>();
+    for (const f of allBasFiles) {
+      decodedMap.set(f, decodeBasicBuffer(f.bytes));
+    }
+    const nonEmptyBas = allBasFiles.filter((f) => (decodedMap.get(f) ?? '').trim().length > 0);
+    const basFiles = nonEmptyBas.length > 0 ? nonEmptyBas : allBasFiles;
+
+    for (const priorityName of MAIN_BAS_PRIORITY) {
+      const match = basFiles.find((f) => f.name === priorityName);
+      if (match) return match;
+    }
+
+    if (basFiles.length === 1) {
+      return basFiles[0];
+    }
+
+    if (archiveBaseName) {
+      const targetStem = normalizeBinFilename(archiveBaseName).replace(/\.(ZIP|LZH|DSK)$/i, '');
+      const stemMatch = basFiles.find(
+        (f) => f.name.replace(/\.(BAS|LDR)$/i, '') === targetStem
+      );
+      if (stemMatch) return stemMatch;
+    }
+
+    // Analyze which .BAS files are referenced as targets by other .BAS files (via RUN/LOAD/CHAIN/MERGE)
+    const referencedTargets = new Set<string>();
+    const chainLoaders: VirtualBinFile[] = [];
+    const bloadLoaders: VirtualBinFile[] = [];
+
+    for (const f of basFiles) {
+      const txt = decodedMap.get(f) ?? '';
+      let chainsBas = false;
+      const chainRe = /\b(?:RUN|LOAD|CHAIN(?:\s+MERGE)?|MERGE)\s*"([^"]+)"/gi;
+      let m: RegExpExecArray | null;
+      while ((m = chainRe.exec(txt)) !== null) {
+        const target = normalizeBinFilename(m[1]);
+        if (target && target !== f.name) {
+          referencedTargets.add(target);
+          if (!target.includes('.')) {
+            referencedTargets.add(`${target}.BAS`);
+            referencedTargets.add(`${target}.LDR`);
+          }
+          chainsBas = true;
+        }
+      }
+      if (chainsBas) {
+        chainLoaders.push(f);
+      } else if (/\bBLOAD\s*"[^"]+"/i.test(txt)) {
+        bloadLoaders.push(f);
+      }
+    }
+
+    // Prefer a root chain-loader that isn't itself called by another .BAS file
+    const rootChainLoader = chainLoaders.find((f) => !referencedTargets.has(f.name));
+    if (rootChainLoader) return rootChainLoader;
+
+    // Next prefer a root BLOAD loader that isn't called by another .BAS file
+    const rootBloadLoader = bloadLoaders.find((f) => !referencedTargets.has(f.name));
+    if (rootBloadLoader) return rootBloadLoader;
+
+    if (chainLoaders.length > 0) return chainLoaders[0];
+    if (bloadLoaders.length > 0) return bloadLoaders[0];
+
+    // Fallback: largest .BAS file
+    return [...basFiles].sort((a, b) => b.bytes.length - a.bytes.length)[0];
+  }
+
+  // Fallback: check .txt files that look like numbered MSX BASIC programs
+  const txtCandidates = files.filter(
+    (f) => f.fileKind === 'text' && !NON_CODE_DOC_RE.test(f.name)
+  );
+  for (const f of txtCandidates) {
+    const txt = decodeTextBuffer(f.bytes);
+    if (looksLikeBasicSource(txt)) {
+      return f;
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Selects the best binary entry file when an archive contains only .BIN files (no .BAS).
+ * Prefers named entry binaries and genuine RAM-executable MSX 0xFE binaries over VRAM dumps.
+ */
+export function selectMainBinFile(
+  files: VirtualBinFile[],
+  archiveBaseName?: string
+): VirtualBinFile | null {
+  const bins = files.filter((f) => f.fileKind === 'bin');
+  if (bins.length === 0) return null;
+
+  for (const priorityName of MAIN_BIN_PRIORITY) {
+    const match = bins.find((f) => f.name === priorityName);
+    if (match) return match;
+  }
+
+  if (archiveBaseName) {
+    const targetStem = normalizeBinFilename(archiveBaseName).replace(/\.(ZIP|LZH|DSK)$/i, '');
+    const stemMatch = bins.find((f) => f.name.replace(/\.[^.]+$/, '') === targetStem);
+    if (stemMatch) return stemMatch;
+  }
+
+  // Prefer genuine RAM-executable MSX 0xFE binaries (startAddr >= 0x4000, valid execAddr)
+  const ramExecutables = bins.filter(
+    (f) =>
+      f.hasMsxHeader &&
+      detectMsxScreenModeFromFilename(f.name) === null &&
+      f.startAddr >= 0x4000 &&
+      f.execAddr >= f.startAddr &&
+      f.execAddr <= f.endAddr
+  );
+  if (ramExecutables.length > 0) {
+    return ramExecutables[0];
+  }
+
+  const nonScreenWithHeader = bins.filter(
+    (f) => f.hasMsxHeader && detectMsxScreenModeFromFilename(f.name) === null && f.startAddr > 0
+  );
+  if (nonScreenWithHeader.length > 0) {
+    return nonScreenWithHeader[0];
+  }
+
+  const screenImages = bins.filter((f) => detectMsxScreenModeFromFilename(f.name) !== null);
+  if (screenImages.length > 0) {
+    return screenImages[0];
+  }
+
+  const withHeader = bins.filter((f) => f.hasMsxHeader);
+  if (withHeader.length > 0) return withHeader[0];
+  return [...bins].sort((a, b) => b.bytes.length - a.bytes.length)[0];
+}
+
+/**
+ * Builds a standard MSX BSAVE/BLOAD binary with 0xFE header from RAM bytes.
+ */
+export function buildMsxBinBytes(
+  startAddr: number,
+  payload: Uint8Array,
+  execAddr?: number
+): Uint8Array {
+  const start = startAddr & 0xffff;
+  const end = (start + Math.max(0, payload.length - 1)) & 0xffff;
+  const exec = (execAddr ?? start) & 0xffff;
+  const out = new Uint8Array(7 + payload.length);
+  out[0] = 0xfe;
+  out[1] = start & 0xff;
+  out[2] = (start >> 8) & 0xff;
+  out[3] = end & 0xff;
+  out[4] = (end >> 8) & 0xff;
+  out[5] = exec & 0xff;
+  out[6] = (exec >> 8) & 0xff;
+  out.set(payload, 7);
+  return out;
+}
+
+/**
+ * Formats a 16-bit address in MSX BASIC hexadecimal notation (e.g. &HC000).
+ */
+export function formatHex16(addr: number): string {
+  return `&H${(addr & 0xffff).toString(16).toUpperCase().padStart(4, '0')}`;
+}
+
+/**
+ * Generates a built-in demo MSX machine-code .BIN file ("DEMO.BIN") at &HC000:
+ *   - Prints "Z80 OK!\r\n" via MSX BIOS CHPUT (&H00A2)
+ *   - Doubles the integer argument passed in HL (ADD HL, HL) and returns it
+ */
+export function createDemoBinFile(): VirtualBinFile {
+  const code = new Uint8Array([
+    0xe5,             // C000: PUSH HL
+    0x11, 0x11, 0xc0, // C001: LD DE, &HC011
+    0x1a,             // C004: LD A, (DE)
+    0xb7,             // C005: OR A
+    0x28, 0x06,       // C006: JR Z, &HC00E
+    0xcd, 0xa2, 0x00, // C008: CALL &H00A2 (CHPUT)
+    0x13,             // C00B: INC DE
+    0x18, 0xf6,       // C00C: JR &HC004
+    0xe1,             // C00E: POP HL
+    0x29,             // C00F: ADD HL, HL
+    0xc9,             // C010: RET
+    // C011: "Z80 OK!\r\n\0"
+    0x5a, 0x38, 0x30, 0x20, 0x4f, 0x4b, 0x21, 0x0d, 0x0a, 0x00,
+  ]);
+  const full = buildMsxBinBytes(0xc000, code, 0xc000);
+  return parseBinFile('DEMO.BIN', full);
+}
