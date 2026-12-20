@@ -79,7 +79,9 @@ body {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
+  flex-wrap: wrap;
+  row-gap: 6px;
+  column-gap: 10px;
   padding: 8px 14px;
   background: linear-gradient(90deg, #101936 0%, #16244f 100%);
   border-bottom: 2px solid var(--border-retro);
@@ -187,19 +189,101 @@ body {
   border-color: var(--accent-yellow);
 }
 
-/* Flat MSX-First Split-Screen Workspace (No nested right-column flex/grid chains) */
+/* Flat MSX-First Split-Screen Workspace with Draggable Splitters */
 .workspace {
+  --split-left: 52.5fr;
+  --split-right: 47.5fr;
+  --split-top: 36fr;
+  --split-bottom: 64fr;
   min-width: 0;
   min-height: 0;
   display: grid;
   grid-template-areas:
-    "editor guide"
-    "editor msx";
-  grid-template-columns: minmax(320px, 1.05fr) minmax(360px, 0.95fr);
-  grid-template-rows: minmax(110px, 0.72fr) minmax(280px, 1.28fr);
-  gap: 10px;
+    "editor v-split guide"
+    "editor v-split h-split"
+    "editor v-split msx";
+  grid-template-columns: minmax(200px, var(--split-left)) 10px minmax(220px, var(--split-right));
+  grid-template-rows: minmax(84px, var(--split-top)) 10px minmax(160px, var(--split-bottom));
+  gap: 0;
   padding: 10px;
   overflow: hidden;
+}
+
+/* Draggable Pane Splitters */
+.pane-splitter {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  touch-action: none;
+  user-select: none;
+  z-index: 5;
+  border-radius: 4px;
+  transition: background 0.14s ease;
+}
+
+.pane-splitter-col {
+  grid-area: v-split;
+  cursor: col-resize;
+}
+
+.pane-splitter-row {
+  grid-area: h-split;
+  cursor: row-resize;
+}
+
+.splitter-grip {
+  display: block;
+  border-radius: 999px;
+  background: rgba(122, 152, 232, 0.45);
+  transition: background 0.14s ease, box-shadow 0.14s ease, transform 0.14s ease;
+  pointer-events: none;
+}
+
+.pane-splitter-col .splitter-grip {
+  width: 4px;
+  height: 44px;
+}
+
+.pane-splitter-row .splitter-grip {
+  width: 44px;
+  height: 4px;
+}
+
+.pane-splitter:hover,
+.pane-splitter:focus-visible,
+.pane-splitter.is-dragging {
+  background: rgba(62, 228, 255, 0.16);
+  outline: none;
+}
+
+.pane-splitter:hover .splitter-grip,
+.pane-splitter:focus-visible .splitter-grip,
+.pane-splitter.is-dragging .splitter-grip {
+  background: var(--accent-cyan);
+  box-shadow: 0 0 8px rgba(62, 228, 255, 0.7);
+}
+
+.pane-splitter-col:hover .splitter-grip,
+.pane-splitter-col.is-dragging .splitter-grip {
+  transform: scaleY(1.25);
+}
+
+.pane-splitter-row:hover .splitter-grip,
+.pane-splitter-row.is-dragging .splitter-grip {
+  transform: scaleX(1.25);
+}
+
+body.is-resizing-col,
+body.is-resizing-col * {
+  cursor: col-resize !important;
+  user-select: none !important;
+}
+
+body.is-resizing-row,
+body.is-resizing-row * {
+  cursor: row-resize !important;
+  user-select: none !important;
 }
 
 .pane {
@@ -224,7 +308,9 @@ body {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  flex-wrap: wrap;
+  row-gap: 5px;
+  column-gap: 8px;
   padding: 7px 12px;
   flex-shrink: 0;
 }
@@ -248,7 +334,9 @@ body {
 .pane-title-group {
   display: flex;
   align-items: center;
-  gap: 8px;
+  flex-wrap: wrap;
+  row-gap: 4px;
+  column-gap: 8px;
   min-width: 0;
 }
 
@@ -312,12 +400,12 @@ body {
   cursor: pointer;
 }
 
-/* Editor Toolbar */
+/* Editor Toolbar (wraps cleanly onto 2-3 rows when narrow) */
 .editor-toolbar {
   display: flex;
   align-items: center;
-  gap: 6px;
-  padding: 7px 10px;
+  gap: 4px;
+  padding: 6px 8px;
   background: #10205c;
   border-bottom: 1px solid #2b45a1;
   flex-wrap: wrap;
@@ -334,6 +422,12 @@ body {
   font-family: var(--font-ui);
   transition: filter 0.12s, transform 0.08s;
   white-space: nowrap;
+}
+
+.editor-toolbar .action-btn {
+  padding: 5px 7px;
+  font-size: 11.5px;
+  flex-shrink: 0;
 }
 
 .action-btn:hover:not(:disabled) {
@@ -419,7 +513,6 @@ body {
   background: #3d2140;
   color: #ffb0be;
   border-color: #7d3c52;
-  margin-left: auto;
 }
 
 /* Command Palette */
@@ -1432,7 +1525,7 @@ body {
   display: flex;
   flex-direction: column;
   min-width: 0;
-  min-height: 240px;
+  min-height: 160px;
   overflow: hidden;
   background: #0a0f1f;
   border-color: #4869d6;
@@ -1509,8 +1602,11 @@ body {
 .output-header-actions {
   display: flex;
   align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
   gap: 5px;
-  flex-shrink: 0;
+  flex: 1 1 auto;
+  min-width: 0;
 }
 
 .output-crisp-btn {
@@ -1548,42 +1644,6 @@ body {
 }
 
 .output-crisp-btn.active:hover {
-  background: linear-gradient(180deg, #218577 0%, #19635a 100%);
-  color: #ffffff;
-}
-
-.output-subwin-btn {
-  background: #17345e;
-  color: #dff4ff;
-  border: 1px solid #3f82c9;
-  border-radius: 4px;
-  padding: 3px 7px;
-  font-size: 11px;
-  font-weight: 800;
-  cursor: pointer;
-  font-family: var(--font-ui);
-  white-space: nowrap;
-  transition: background 0.12s, border-color 0.12s, color 0.12s, transform 0.08s;
-}
-
-.output-subwin-btn:hover {
-  background: #214a85;
-  border-color: var(--accent-cyan);
-  color: #ffffff;
-}
-
-.output-subwin-btn:active {
-  transform: translateY(1px);
-}
-
-.output-subwin-btn.active {
-  background: linear-gradient(180deg, #1b6f63 0%, #145049 100%);
-  border-color: #4ef2d2;
-  color: #e8fff9;
-  box-shadow: 0 0 0 1px rgba(78, 242, 210, 0.32);
-}
-
-.output-subwin-btn.active:hover {
   background: linear-gradient(180deg, #218577 0%, #19635a 100%);
   color: #ffffff;
 }
@@ -1672,6 +1732,19 @@ body {
   padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
 }
 
+.pane-output.is-fullscreen .output-header {
+  flex-wrap: wrap;
+  align-items: center;
+  row-gap: 6px;
+  column-gap: 8px;
+}
+
+.pane-output.is-fullscreen .output-header-actions {
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 5px;
+}
+
 .pane-output.is-fullscreen .fs-only-btn {
   display: inline-flex;
   align-items: center;
@@ -1687,7 +1760,7 @@ body {
 .msx-screen-stage {
   flex: 1 1 0;
   min-width: 0;
-  min-height: 180px;
+  min-height: 100px;
   width: 100%;
   position: relative;
   display: flex;
@@ -2078,126 +2151,14 @@ body {
   line-height: 1.5;
 }
 
-/* Title / Boot Overlay */
-.title-overlay {
-  position: fixed;
-  inset: 0;
-  z-index: 50;
-  background: radial-gradient(circle at 50% 35%, #162458 0%, #0b1438 72%);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 16px;
-}
-
-.title-overlay.hidden {
-  display: none;
-}
-
-.boot-screen {
-  width: min(560px, 100%);
-  background: linear-gradient(160deg, #1b38b8 0%, #102070 100%);
-  border: 3px solid var(--accent-cyan);
-  border-radius: 10px;
-  padding: 26px 24px;
-  text-align: center;
-  box-shadow: 0 0 40px rgba(62, 228, 255, 0.28), inset 0 0 0 3px #122680;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 14px;
-}
-
-.boot-logo-row {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-}
-
-.boot-msx-logo {
-  font-family: var(--font-pixel);
-  font-size: 28px;
-  color: #0b1847;
-  background: #ffffff;
-  padding: 4px 12px;
-  border-radius: 5px;
-  box-shadow: 0 3px 0 #7094ff;
-}
-
-.boot-version {
-  font-family: var(--font-pixel);
-  font-size: 13px;
-  color: var(--accent-cyan);
-}
-
-.boot-title {
-  font-size: 32px;
-  font-weight: 900;
-  color: #ffffff;
-  letter-spacing: 0.06em;
-  text-shadow: 0 3px 0 #0a1442;
-}
-
-.boot-lead {
-  font-size: 14px;
-  line-height: 1.65;
-  color: #e2ecff;
-}
-
-.boot-features {
-  display: flex;
-  gap: 8px;
-  flex-wrap: wrap;
-  justify-content: center;
-}
-
-.boot-chip {
-  background: rgba(8, 18, 61, 0.65);
-  border: 1px solid #5980ff;
-  color: var(--accent-yellow);
-  font-size: 12px;
-  font-weight: 700;
-  padding: 4px 10px;
-  border-radius: 20px;
-}
-
-.boot-start-btn {
-  margin-top: 6px;
-  background: var(--accent-yellow);
-  color: #161404;
-  border: 2px solid #fff3a1;
-  border-radius: 6px;
-  padding: 12px 28px;
-  font-size: 17px;
-  font-weight: 900;
-  cursor: pointer;
-  font-family: var(--font-ui);
-  box-shadow: 0 4px 0 #997600;
-  transition: transform 0.1s, filter 0.1s;
-}
-
-.boot-start-btn:hover {
-  filter: brightness(1.06);
-  transform: translateY(-1px);
-}
-
-.boot-start-btn:active {
-  transform: translateY(2px);
-}
-
-.boot-hint {
-  font-size: 12px;
-  color: #a9c0ff;
-}
-
 /* Responsive adjustments for narrow editor pane & phones */
 @media (max-width: 900px) {
   .brand-sub {
     display: none;
   }
   .workspace {
-    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
-    gap: 6px;
+    grid-template-columns: minmax(160px, var(--split-left)) 10px minmax(180px, var(--split-right));
+    gap: 0;
     padding: 6px;
   }
   .action-btn {
@@ -2216,6 +2177,9 @@ body {
     min-height: 100dvh;
     overflow: visible;
   }
+  .pane-splitter {
+    display: none;
+  }
   .workspace {
     height: auto;
     overflow: visible;
@@ -2225,6 +2189,7 @@ body {
       "guide";
     grid-template-columns: minmax(0, 1fr);
     grid-template-rows: auto minmax(340px, auto) minmax(220px, auto);
+    gap: 6px;
   }
   .pane-output:not(.is-fullscreen) {
     height: auto;
@@ -2237,15 +2202,12 @@ body {
     min-height: 220px;
     max-height: 60vh;
   }
+  .output-header-actions {
+    justify-content: flex-start;
+  }
   .sample-quickbar {
     display: none;
   }
-}
-
-.app-shell.on-title .topbar,
-.app-shell.on-title .workspace {
-  visibility: hidden;
-  pointer-events: none;
 }
 
 @media (max-height: 460px) and (min-width: 680px) {
@@ -2261,10 +2223,10 @@ body {
     display: none;
   }
   .workspace {
-    gap: 6px;
+    gap: 0;
     padding: 6px;
-    grid-template-columns: minmax(0, 0.96fr) minmax(0, 1.04fr);
-    grid-template-rows: minmax(76px, 0.34fr) minmax(176px, 0.66fr);
+    grid-template-columns: minmax(160px, var(--split-left)) 8px minmax(180px, var(--split-right));
+    grid-template-rows: minmax(70px, var(--split-top)) 8px minmax(140px, var(--split-bottom));
   }
   .pane-header {
     padding: 4px 8px;
@@ -2301,10 +2263,10 @@ body {
     font-size: 11px;
   }
   .pane-output {
-    min-height: 150px;
+    min-height: 140px;
   }
   .msx-screen-stage {
-    min-height: 100px;
+    min-height: 90px;
     padding: 4px;
   }
   .guide-body {
@@ -2335,7 +2297,6 @@ body {
   }
   .output-crisp-btn,
   .output-debug-btn,
-  .output-subwin-btn,
   .output-fs-btn,
   .fs-only-btn {
     padding: 2px 5px;

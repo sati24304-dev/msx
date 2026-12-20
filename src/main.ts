@@ -69,6 +69,13 @@ import { DebugLogger, hex16 } from './debugLog';
 const STORAGE_CODE_KEY = 'retro_basic_dojo_code_v1';
 const STORAGE_ASM_KEY = 'retro_basic_dojo_asm_v1';
 const STORAGE_CRISP_DISPLAY_KEY = 'retro_basic_dojo_crisp_display_v1';
+const STORAGE_LAYOUT_KEY = 'retro_basic_dojo_layout_v1';
+const DEFAULT_SPLIT_COL = 0.525;
+const DEFAULT_SPLIT_ROW = 0.36;
+const MIN_SPLIT_COL = 0.2;
+const MAX_SPLIT_COL = 0.8;
+const MIN_SPLIT_ROW = 0.15;
+const MAX_SPLIT_ROW = 0.8;
 const MAX_UNDO_HISTORY = 100;
 
 const ASM_SAMPLE_CODE = `; MSX Z80 アセンブリ サンプル
@@ -103,8 +110,6 @@ class RetroBasicDojoApp {
   private interpreter: BasicInterpreter;
 
   // DOM elements
-  private titleOverlay = document.getElementById('title-overlay') as HTMLElement;
-  private btnStartApp = document.getElementById('btn-start-app') as HTMLButtonElement;
   private btnBgm = document.getElementById('btn-bgm') as HTMLButtonElement;
   private btnFsBgm = document.getElementById('btn-fs-bgm') as HTMLButtonElement | null;
   private sampleQuickbar = document.getElementById('sample-quickbar') as HTMLElement;
@@ -170,6 +175,9 @@ class RetroBasicDojoApp {
   private guideBody = document.getElementById('guide-body') as HTMLElement;
   private guideTabs = Array.from(document.querySelectorAll<HTMLButtonElement>('.guide-tab'));
 
+  private workspaceEl = document.getElementById('workspace') as HTMLElement;
+  private splitterCol = document.getElementById('splitter-col') as HTMLElement | null;
+  private splitterRow = document.getElementById('splitter-row') as HTMLElement | null;
   private paneOutput = document.getElementById('pane-output') as HTMLElement;
   private msxScreenStage = document.getElementById('msx-screen-stage') as HTMLElement;
   private msxCanvas = document.getElementById('msx-canvas') as HTMLCanvasElement;
@@ -186,7 +194,6 @@ class RetroBasicDojoApp {
   private btnDebugCopy = document.getElementById('btn-debug-copy') as HTMLButtonElement;
   private btnDebugClear = document.getElementById('btn-debug-clear') as HTMLButtonElement;
   private btnDebugClose = document.getElementById('btn-debug-close') as HTMLButtonElement;
-  private btnPopout = document.getElementById('btn-subwin') as HTMLButtonElement | null;
   private btnFullscreen = document.getElementById('btn-fullscreen') as HTMLButtonElement;
   private btnFsRun = document.getElementById('btn-fs-run') as HTMLButtonElement;
   private btnFsStop = document.getElementById('btn-fs-stop') as HTMLButtonElement;
@@ -229,12 +236,8 @@ class RetroBasicDojoApp {
   private activeExecLineNum: number | null = null;
   private lastFixedCode: string | null = null;
   private isFullscreen = false;
-  private popoutWin: Window | null = null;
-  private popoutCanvas: HTMLCanvasElement | null = null;
-  private popoutCtx: CanvasRenderingContext2D | null = null;
-  private popoutStatusEl: HTMLElement | null = null;
-  private popoutModeEl: HTMLElement | null = null;
-  private popoutMirrorScheduled = false;
+  private splitCol = DEFAULT_SPLIT_COL;
+  private splitRow = DEFAULT_SPLIT_ROW;
   private displayOutputMode: DisplayOutputMode = 'standard';
   private lastVisibilityCheckAt = 0;
   private crispDisplayEnabled = false;
@@ -276,7 +279,7 @@ class RetroBasicDojoApp {
   private zipBtnFlashTimer: number | null = null;
 
   public state: AppGameState = {
-    screen: 'title',
+    screen: 'playing',
     score: 0,
     lives: 1,
     player: { x: 0, y: 0 },
@@ -311,18 +314,15 @@ class RetroBasicDojoApp {
     activeAsmDoc: ASM_INSTRUCTIONS[0].id,
     debugLogCount: 0,
     debugLogOpen: false,
-    popoutOpen: false,
     renderedFrames: 0,
+    splitCol: DEFAULT_SPLIT_COL,
+    splitRow: DEFAULT_SPLIT_ROW,
   };
 
   constructor() {
     this.display = new MsxDisplay(this.msxCanvas);
-    this.display.onDisplayConfigChange = () => {
-      this.syncPopoutWindowMeta();
-    };
     this.display.onFrameRendered = () => {
       this.state.renderedFrames = this.display.getRenderedFrameCount();
-      this.schedulePopoutMirror();
     };
     this.interpreter = new BasicInterpreter(
       this.display,
@@ -377,10 +377,12 @@ class RetroBasicDojoApp {
     this.buildColorLegend();
     this.renderPaletteChips();
     this.bindEvents();
+    this.restorePaneSizesSync();
+    this.bindPaneSplitters();
     this.restoreCrispDisplaySync();
     this.syncBinDiskUi();
 
-    // Load default sample immediately so the workspace is ready behind the boot overlay
+    // Load default sample and boot directly into the workspace
     this.editor.value = SAMPLES[0].code;
     this.resetHistory(SAMPLES[0].code);
     this.asmEditor.value = '';
@@ -389,12 +391,201 @@ class RetroBasicDojoApp {
     this.syncAsmMeta();
     this.renderGuide();
 
-    // Hydrate saved user code asynchronously without blocking boot
-    void this.hydrateSavedCode();
-
     this.registerWindowHandle();
+    this.ensureMsxScreenVisible();
+    this.runProgram();
     this.display.forceRedraw();
     this.startLoop();
+
+    // Hydrate saved user code asynchronously without blocking boot
+    void this.hydrateSavedCode();
+  }
+
+  private parseSavedLayout(saved: string | null): { col: number; row: number } | null {
+    if (!saved) return null;
+    try {
+      const parsed = JSON.parse(saved) as { col?: unknown; row?: unknown };
+      const col = typeof parsed.col === 'number' && Number.isFinite(parsed.col) ? parsed.col : null;
+      const row = typeof parsed.row === 'number' && Number.isFinite(parsed.row) ? parsed.row : null;
+      if (col === null || row === null) return null;
+      return { col, row };
+    } catch {
+      return null;
+    }
+  }
+
+  private restorePaneSizesSync(): void {
+    try {
+      const saved = window.localStorage?.getItem(STORAGE_LAYOUT_KEY) ?? null;
+      const parsed = this.parseSavedLayout(saved);
+      if (parsed) {
+        this.applyPaneSizes(parsed.col, parsed.row, false);
+        return;
+      }
+    } catch {
+      // Ignore sandboxed iframe SecurityError
+    }
+    this.applyPaneSizes(DEFAULT_SPLIT_COL, DEFAULT_SPLIT_ROW, false);
+  }
+
+  public applyPaneSizes(col: number, row: number, persist = true): void {
+    const clampedCol = Math.max(MIN_SPLIT_COL, Math.min(MAX_SPLIT_COL, col));
+    const clampedRow = Math.max(MIN_SPLIT_ROW, Math.min(MAX_SPLIT_ROW, row));
+    this.splitCol = clampedCol;
+    this.splitRow = clampedRow;
+    this.state.splitCol = Number(clampedCol.toFixed(4));
+    this.state.splitRow = Number(clampedRow.toFixed(4));
+
+    if (this.workspaceEl) {
+      this.workspaceEl.style.setProperty('--split-left', `${(clampedCol * 100).toFixed(2)}fr`);
+      this.workspaceEl.style.setProperty(
+        '--split-right',
+        `${((1 - clampedCol) * 100).toFixed(2)}fr`
+      );
+      this.workspaceEl.style.setProperty('--split-top', `${(clampedRow * 100).toFixed(2)}fr`);
+      this.workspaceEl.style.setProperty(
+        '--split-bottom',
+        `${((1 - clampedRow) * 100).toFixed(2)}fr`
+      );
+    }
+
+    this.splitterCol?.setAttribute('aria-valuenow', String(Math.round(clampedCol * 100)));
+    this.splitterRow?.setAttribute('aria-valuenow', String(Math.round(clampedRow * 100)));
+
+    if (persist) {
+      const serialized = JSON.stringify({
+        col: Number(clampedCol.toFixed(4)),
+        row: Number(clampedRow.toFixed(4)),
+      });
+      try {
+        window.localStorage?.setItem(STORAGE_LAYOUT_KEY, serialized);
+      } catch {
+        // Ignore sandboxed iframe SecurityError
+      }
+      saveValue(STORAGE_LAYOUT_KEY, serialized);
+    }
+
+    this.display.forceRedraw();
+  }
+
+  public resetPaneSizes(axis: 'both' | 'col' | 'row' = 'both', announce = true): void {
+    const nextCol = axis === 'row' ? this.splitCol : DEFAULT_SPLIT_COL;
+    const nextRow = axis === 'col' ? this.splitRow : DEFAULT_SPLIT_ROW;
+    this.applyPaneSizes(nextCol, nextRow, true);
+    if (announce) {
+      this.showToast('枠サイズを初期設定に戻しました', 'info');
+    }
+  }
+
+  private bindPaneSplitters(): void {
+    const bindAxis = (splitter: HTMLElement | null, axis: 'col' | 'row'): void => {
+      if (!splitter) return;
+      let activePointerId: number | null = null;
+      const bodyClass = axis === 'col' ? 'is-resizing-col' : 'is-resizing-row';
+
+      const updateFromClientPos = (clientX: number, clientY: number): void => {
+        const rect = this.workspaceEl.getBoundingClientRect();
+        const style = window.getComputedStyle(this.workspaceEl);
+        const padLeft = parseFloat(style.paddingLeft) || 0;
+        const padRight = parseFloat(style.paddingRight) || 0;
+        const padTop = parseFloat(style.paddingTop) || 0;
+        const padBottom = parseFloat(style.paddingBottom) || 0;
+
+        if (axis === 'col') {
+          const splitW = splitter.getBoundingClientRect().width || 10;
+          const usableW = Math.max(1, rect.width - padLeft - padRight - splitW);
+          const rawRatio = (clientX - rect.left - padLeft - splitW * 0.5) / usableW;
+          this.applyPaneSizes(rawRatio, this.splitRow, false);
+        } else {
+          const splitH = splitter.getBoundingClientRect().height || 10;
+          const usableH = Math.max(1, rect.height - padTop - padBottom - splitH);
+          const rawRatio = (clientY - rect.top - padTop - splitH * 0.5) / usableH;
+          this.applyPaneSizes(this.splitCol, rawRatio, false);
+        }
+      };
+
+      const finishDrag = (): void => {
+        if (activePointerId === null) return;
+        activePointerId = null;
+        splitter.classList.remove('is-dragging');
+        document.body.classList.remove(bodyClass);
+        this.applyPaneSizes(this.splitCol, this.splitRow, true);
+      };
+
+      splitter.addEventListener('pointerdown', (e) => {
+        if (e.button !== 0 && e.pointerType === 'mouse') return;
+        e.preventDefault();
+        activePointerId = e.pointerId;
+        splitter.classList.add('is-dragging');
+        document.body.classList.add(bodyClass);
+        try {
+          splitter.setPointerCapture(e.pointerId);
+        } catch {
+          // Ignore if capture is unsupported
+        }
+        updateFromClientPos(e.clientX, e.clientY);
+      });
+
+      splitter.addEventListener('pointermove', (e) => {
+        if (activePointerId !== e.pointerId) return;
+        e.preventDefault();
+        updateFromClientPos(e.clientX, e.clientY);
+      });
+
+      splitter.addEventListener('pointerup', (e) => {
+        if (activePointerId !== e.pointerId) return;
+        try {
+          splitter.releasePointerCapture(e.pointerId);
+        } catch {
+          // Ignore
+        }
+        finishDrag();
+      });
+
+      splitter.addEventListener('pointercancel', (e) => {
+        if (activePointerId !== e.pointerId) return;
+        finishDrag();
+      });
+
+      splitter.addEventListener('dblclick', (e) => {
+        e.preventDefault();
+        this.resetPaneSizes(axis, true);
+      });
+
+      splitter.addEventListener('keydown', (e) => {
+        const step = e.shiftKey ? 0.05 : 0.02;
+        if (axis === 'col') {
+          if (e.key === 'ArrowLeft') {
+            e.preventDefault();
+            this.applyPaneSizes(this.splitCol - step, this.splitRow, true);
+          } else if (e.key === 'ArrowRight') {
+            e.preventDefault();
+            this.applyPaneSizes(this.splitCol + step, this.splitRow, true);
+          } else if (e.key === 'Home' || e.key === 'Enter') {
+            e.preventDefault();
+            this.resetPaneSizes('col', true);
+          }
+        } else {
+          if (e.key === 'ArrowUp') {
+            e.preventDefault();
+            this.applyPaneSizes(this.splitCol, this.splitRow - step, true);
+          } else if (e.key === 'ArrowDown') {
+            e.preventDefault();
+            this.applyPaneSizes(this.splitCol, this.splitRow + step, true);
+          } else if (e.key === 'Home' || e.key === 'Enter') {
+            e.preventDefault();
+            this.resetPaneSizes('row', true);
+          }
+        }
+      });
+    };
+
+    bindAxis(this.splitterCol, 'col');
+    bindAxis(this.splitterRow, 'row');
+
+    window.addEventListener('resize', () => {
+      this.display.forceRedraw();
+    });
   }
 
   private parseSavedOutputMode(saved: string | null): DisplayOutputMode | null {
@@ -427,21 +618,26 @@ class RetroBasicDojoApp {
   }
 
   private async hydrateSavedCode(): Promise<void> {
-    const [saved, savedAsm, savedCrisp] = await Promise.all([
+    const [saved, savedAsm, savedCrisp, savedLayout] = await Promise.all([
       loadSavedValue(STORAGE_CODE_KEY),
       loadSavedValue(STORAGE_ASM_KEY),
       loadSavedValue(STORAGE_CRISP_DISPLAY_KEY),
+      loadSavedValue(STORAGE_LAYOUT_KEY),
     ]);
     const savedMode = this.parseSavedOutputMode(savedCrisp);
     if (savedMode) {
       this.setDisplayOutputMode(savedMode, false);
     }
-    if (saved && saved.trim().length > 0 && this.state.screen === 'title') {
+    const parsedLayout = this.parseSavedLayout(savedLayout);
+    if (parsedLayout) {
+      this.applyPaneSizes(parsedLayout.col, parsedLayout.row, false);
+    }
+    if (saved && saved.trim().length > 0 && this.editor.value === SAMPLES[0].code && saved !== SAMPLES[0].code) {
       this.editor.value = saved;
       this.resetHistory(saved);
       this.syncEditorMeta();
     }
-    if (savedAsm && savedAsm.trim().length > 0 && this.state.screen === 'title') {
+    if (savedAsm && savedAsm.trim().length > 0 && this.asmEditor.value === '') {
       this.asmEditor.value = savedAsm;
       this.resetAsmHistory(savedAsm);
       this.syncAsmMeta();
@@ -584,22 +780,16 @@ class RetroBasicDojoApp {
   }
 
   private bindEvents(): void {
-    // Boot / Start overlay
-    const startAction = (): void => {
-      if (this.state.screen !== 'title') return;
-      this.startApp();
+    // Unlock WebAudio cleanly on first user interaction (browser autoplay policy)
+    const unlockOnce = (): void => {
+      this.audio.unlock();
+      window.removeEventListener('pointerdown', unlockOnce);
+      window.removeEventListener('keydown', unlockOnce);
     };
-    this.btnStartApp.addEventListener('click', startAction);
-    this.titleOverlay.addEventListener('click', (e) => {
-      if (e.target === this.titleOverlay) startAction();
-    });
-    window.addEventListener('keydown', (e) => {
-      if (this.state.screen === 'title' && (e.key === 'Enter' || e.key === ' ')) {
-        e.preventDefault();
-        startAction();
-        return;
-      }
+    window.addEventListener('pointerdown', unlockOnce, { passive: true });
+    window.addEventListener('keydown', unlockOnce, { passive: true });
 
+    window.addEventListener('keydown', (e) => {
       if (e.key === 'Escape' && !this.binDiskModal.classList.contains('hidden')) {
         e.preventDefault();
         this.closeBinDiskModal();
@@ -656,10 +846,6 @@ class RetroBasicDojoApp {
 
     window.addEventListener('keyup', (e) => {
       this.handleMsxKeyUp(e);
-    });
-
-    window.addEventListener('beforeunload', () => {
-      this.closePopoutWindow();
     });
 
     window.addEventListener('blur', () => {
@@ -847,16 +1033,6 @@ class RetroBasicDojoApp {
         document.activeElement.blur();
       }
     });
-
-    // Pop-out independent window mirror for MSX output screen
-    if (this.btnPopout) {
-      this.btnPopout.addEventListener('click', () => {
-        this.audio.unlock();
-        this.audio.playClick();
-        this.btnPopout?.blur();
-        this.openPopoutWindow();
-      });
-    }
 
     // Fullscreen output toggle & fullscreen quick run/stop
     this.btnFullscreen.addEventListener('click', () => {
@@ -1421,10 +1597,7 @@ class RetroBasicDojoApp {
     this.interpreter.clearInput();
     this.audio.playRunChime();
     this.state.screen = 'playing';
-    document.getElementById('app')?.classList.remove('on-title');
-    this.titleOverlay.classList.add('hidden');
     this.ensureMsxScreenVisible();
-    // Automatically run the welcome sample so the bottom-right MSX screen comes alive right away!
     this.runProgram();
     this.display.forceRedraw();
   }
@@ -4258,294 +4431,6 @@ class RetroBasicDojoApp {
     this.display.forceRedraw();
   }
 
-  public openPopoutWindow(): boolean {
-    if (this.popoutWin && !this.popoutWin.closed && this.popoutCanvas && this.popoutCtx) {
-      try {
-        this.popoutWin.focus();
-      } catch {
-        // Ignore focus restrictions
-      }
-      this.syncPopoutWindowMeta();
-      this.mirrorToPopoutNow();
-      this.showToast('別窓のMSX実行画面を前面に表示しました', 'info');
-      return true;
-    }
-
-    let win: Window | null = null;
-    try {
-      win = window.open(
-        '',
-        'retro_basic_dojo_msx_screen',
-        'width=680,height=560,resizable=yes,scrollbars=no'
-      );
-    } catch {
-      win = null;
-    }
-
-    if (!win) {
-      this.showToast(
-        'ポップアップがブロックされました。ブラウザのポップアップ許可をオンにしてからお試しください。',
-        'warn'
-      );
-      return false;
-    }
-
-    try {
-      const doc = win.document;
-      doc.open();
-      doc.write(`<!doctype html>
-<html lang="ja">
-<head>
-  <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>MSX 実行画面（別窓） - レトロBASIC道場</title>
-  <style>
-    * { box-sizing: border-box; margin: 0; padding: 0; }
-    html, body {
-      width: 100%;
-      height: 100%;
-      overflow: hidden;
-      background: #060a16;
-      color: #f2f6ff;
-      font-family: 'Hiragino Kaku Gothic ProN', 'Yu Gothic', 'Meiryo', sans-serif;
-      display: flex;
-      flex-direction: column;
-    }
-    .subwin-bar {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 8px;
-      padding: 6px 12px;
-      background: #121c38;
-      border-bottom: 1px solid #2c417d;
-      flex-shrink: 0;
-    }
-    .subwin-title-group {
-      display: flex;
-      align-items: center;
-      gap: 8px;
-      min-width: 0;
-    }
-    .subwin-title {
-      font-size: 13px;
-      font-weight: 800;
-      white-space: nowrap;
-    }
-    .subwin-badge {
-      font-family: monospace;
-      font-size: 11px;
-      font-weight: 700;
-      padding: 2px 7px;
-      border-radius: 4px;
-      background: #1b2d63;
-      color: #9ec5ff;
-      white-space: nowrap;
-    }
-    .subwin-status {
-      font-family: monospace;
-      font-size: 11px;
-      font-weight: 700;
-      color: #3ee4ff;
-      white-space: nowrap;
-    }
-    .subwin-close {
-      background: #3d2140;
-      color: #ffd0d9;
-      border: 1px solid #8a435a;
-      border-radius: 4px;
-      padding: 3px 10px;
-      font-size: 11.5px;
-      font-weight: 800;
-      cursor: pointer;
-    }
-    .subwin-close:hover {
-      background: #5c2848;
-      color: #ffffff;
-    }
-    .subwin-stage {
-      flex: 1 1 auto;
-      min-height: 0;
-      width: 100%;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      padding: 10px;
-      background: #050914;
-    }
-    #msx-subwin-canvas {
-      display: block;
-      width: min(100%, calc((100vh - 84px) * 4 / 3));
-      height: auto;
-      max-width: 100%;
-      max-height: 100%;
-      aspect-ratio: 4 / 3;
-      border: 3px solid #263c85;
-      border-radius: 4px;
-      background: #1b38b8;
-      box-shadow: 0 0 28px rgba(33, 66, 255, 0.35);
-      image-rendering: pixelated;
-      image-rendering: crisp-edges;
-    }
-    .subwin-hint {
-      padding: 4px 10px;
-      text-align: center;
-      font-size: 11px;
-      color: #96addc;
-      background: #0d152b;
-      border-top: 1px solid #21325e;
-      flex-shrink: 0;
-    }
-  </style>
-</head>
-<body>
-  <header class="subwin-bar">
-    <div class="subwin-title-group">
-      <span class="subwin-title">MSX 実行画面（別窓）</span>
-      <span id="subwin-mode" class="subwin-badge">SCREEN 1</span>
-      <span id="subwin-status" class="subwin-status">READY</span>
-    </div>
-    <button id="subwin-close-btn" class="subwin-close" type="button">✕ 閉じる</button>
-  </header>
-  <main class="subwin-stage" style="display: flex;">
-    <canvas id="msx-subwin-canvas" width="512" height="384" aria-label="MSX 出力スクリーン（別窓）" style="display: block;"></canvas>
-  </main>
-  <footer class="subwin-hint">このウィンドウをクリックするとキーボード操作がそのままMSXに届きます</footer>
-</body>
-</html>`);
-      doc.close();
-
-      const canvas = doc.getElementById('msx-subwin-canvas') as HTMLCanvasElement | null;
-      const ctx = canvas?.getContext('2d') ?? null;
-      if (!canvas || !ctx) {
-        win.close();
-        this.showToast('別窓キャンバスの初期化に失敗しました', 'error');
-        return false;
-      }
-
-      this.popoutWin = win;
-      this.popoutCanvas = canvas;
-      this.popoutCtx = ctx;
-      this.popoutModeEl = doc.getElementById('subwin-mode');
-      this.popoutStatusEl = doc.getElementById('subwin-status');
-      this.state.popoutOpen = true;
-
-      const closeBtn = doc.getElementById('subwin-close-btn');
-      closeBtn?.addEventListener('click', () => {
-        this.closePopoutWindow();
-      });
-
-      win.addEventListener('keydown', (e: KeyboardEvent) => {
-        this.handleMsxKeyDown(e);
-      });
-      win.addEventListener('keyup', (e: KeyboardEvent) => {
-        this.handleMsxKeyUp(e);
-      });
-      win.addEventListener('blur', () => {
-        this.heldKeys.clear();
-        this.interpreter.clearInput();
-      });
-      win.addEventListener('beforeunload', () => {
-        this.handlePopoutClosed();
-      });
-
-      this.syncPopoutButtonUi();
-      this.syncPopoutWindowMeta();
-      this.mirrorToPopoutNow();
-      try {
-        win.focus();
-      } catch {
-        // Ignore focus restrictions
-      }
-      this.showToast('MSX実行画面を別ウィンドウで開きました（リアルタイム同期・キー入力対応）', 'success');
-      return true;
-    } catch {
-      try {
-        win.close();
-      } catch {
-        // Ignore close error
-      }
-      this.handlePopoutClosed();
-      this.showToast('別ウィンドウの作成に失敗しました', 'error');
-      return false;
-    }
-  }
-
-  public closePopoutWindow(): void {
-    const win = this.popoutWin;
-    this.handlePopoutClosed();
-    if (win && !win.closed) {
-      try {
-        win.close();
-      } catch {
-        // Ignore cross-window close errors
-      }
-    }
-  }
-
-  private handlePopoutClosed(): void {
-    this.popoutWin = null;
-    this.popoutCanvas = null;
-    this.popoutCtx = null;
-    this.popoutStatusEl = null;
-    this.popoutModeEl = null;
-    this.popoutMirrorScheduled = false;
-    this.state.popoutOpen = false;
-    this.syncPopoutButtonUi();
-  }
-
-  private syncPopoutButtonUi(): void {
-    if (!this.btnPopout) return;
-    const isOpen = Boolean(this.popoutWin && !this.popoutWin.closed);
-    this.btnPopout.classList.toggle('active', isOpen);
-    this.btnPopout.setAttribute('aria-pressed', isOpen ? 'true' : 'false');
-    this.btnPopout.textContent = isOpen ? '↗ 別窓中' : '↗ 別窓';
-    this.btnPopout.title = isOpen
-      ? '別ウィンドウで表示中（クリックで前面に表示）'
-      : 'MSX実行画面を別ウィンドウでリアルタイム表示（キー入力にも対応）';
-  }
-
-  private syncPopoutWindowMeta(): void {
-    if (!this.popoutWin || this.popoutWin.closed) return;
-    try {
-      if (this.popoutModeEl) {
-        this.popoutModeEl.textContent = this.msxScreenMode.textContent || `SCREEN ${this.display.screenMode}`;
-      }
-      if (this.popoutStatusEl) {
-        this.popoutStatusEl.textContent = this.msxRunStatus.textContent || this.state.runStatus;
-      }
-      if (this.popoutCanvas) {
-        this.popoutCanvas.style.borderColor = this.display.getBorderColorHex();
-        this.popoutCanvas.style.imageRendering = this.display.isHqSmoothMode() ? 'auto' : 'pixelated';
-      }
-    } catch {
-      // Ignore closed window access
-    }
-  }
-
-  private schedulePopoutMirror(): void {
-    if (!this.popoutWin || !this.popoutCanvas || !this.popoutCtx) return;
-    if (this.popoutWin.closed) {
-      this.handlePopoutClosed();
-      return;
-    }
-    if (this.popoutMirrorScheduled) return;
-    this.popoutMirrorScheduled = true;
-    window.requestAnimationFrame(() => {
-      this.popoutMirrorScheduled = false;
-      this.mirrorToPopoutNow();
-    });
-  }
-
-  private mirrorToPopoutNow(): void {
-    if (!this.popoutWin || !this.popoutCanvas || !this.popoutCtx) return;
-    if (this.popoutWin.closed) {
-      this.handlePopoutClosed();
-      return;
-    }
-    this.display.mirrorToCanvas(this.popoutCanvas, this.popoutCtx);
-  }
-
   private handleAutoFix(fixes: AutoFixEntry[], fixedCode: string): void {
     this.state.lastFixes = fixes;
     this.lastFixedCode = fixes.length > 0 ? fixedCode : null;
@@ -4619,7 +4504,7 @@ class RetroBasicDojoApp {
     this.btnFsStop.disabled = stopDisabled;
     this.btnStop.classList.toggle('is-paused', isPaused);
     this.btnFsStop.classList.toggle('is-paused', isPaused);
-    this.btnStop.textContent = isPaused ? '▶ 再開 (RESUME)' : '⏸ 一時停止 (PAUSE)';
+    this.btnStop.textContent = isPaused ? '▶ 再開' : '⏸ 一時停止';
     this.btnStop.title = isPaused
       ? '一時停止した場所から再開'
       : 'プログラムを一時停止（もう一度押すと続きから再開）';
@@ -4631,7 +4516,6 @@ class RetroBasicDojoApp {
     const cpuLabel = this.interpreter.cpuMode > 0 ? ' · R800' : '';
     this.msxScreenMode.textContent = `SCREEN ${this.display.screenMode}${cpuLabel}`;
     this.msxRunStatus.textContent = status;
-    this.syncPopoutWindowMeta();
 
     this.msxLed.className = 'msx-led';
     if (status === 'RUNNING') this.msxLed.classList.add('led-run');
@@ -4869,17 +4753,13 @@ class RetroBasicDojoApp {
       // Standard HTML5 2D game loop: always present the latest MSX frame to #msx-canvas
       this.display.present();
 
-      if (this.state.screen !== 'title' && now - this.lastVisibilityCheckAt >= 1000) {
+      if (now - this.lastVisibilityCheckAt >= 1000) {
         this.lastVisibilityCheckAt = now;
         this.ensureMsxScreenVisible();
       }
 
       if (this.debugLogDirty) {
         this.syncDebugLogUi();
-      }
-
-      if (this.popoutWin && this.popoutWin.closed) {
-        this.handlePopoutClosed();
       }
 
       window.requestAnimationFrame(tick);
@@ -4892,7 +4772,6 @@ class RetroBasicDojoApp {
    * (e.g., browser extensions / ad blockers injecting display:none or visibility:hidden).
    */
   private ensureMsxScreenVisible(): void {
-    if (this.state.screen === 'title') return;
     const targets: Array<{ el: HTMLElement | null; expectedDisplay: string; allowMaxHeightReset?: boolean }> = [
       { el: this.paneOutput, expectedDisplay: 'flex' },
       { el: this.msxScreenStage, expectedDisplay: 'flex', allowMaxHeightReset: true },
@@ -4937,16 +4816,6 @@ class RetroBasicDojoApp {
   private hideGlobalDropOverlay(): void {
     this.globalDragDepth = 0;
     this.globalDropOverlay.classList.add('hidden');
-  }
-
-  private enterWorkspaceIfOnTitle(): void {
-    if (this.state.screen !== 'title') return;
-    this.audio.unlock();
-    this.state.screen = 'playing';
-    document.getElementById('app')?.classList.remove('on-title');
-    this.titleOverlay.classList.add('hidden');
-    this.ensureMsxScreenVisible();
-    this.display.forceRedraw();
   }
 
   private loadBasicCodeIntoEditor(
@@ -5159,7 +5028,6 @@ class RetroBasicDojoApp {
     const mainBas = selectMainBasicFile(addedEntries, nestedDskName ?? archiveName);
 
     if (mainBas) {
-      this.enterWorkspaceIfOnTitle();
       this.closeBinDiskModal();
       const tokenized = isTokenizedBasic(mainBas.bytes);
       const protectedBas = !tokenized && isProtectedBasic(mainBas.bytes);
@@ -5216,7 +5084,6 @@ class RetroBasicDojoApp {
     }
 
     if (mainAsm) {
-      this.enterWorkspaceIfOnTitle();
       this.closeBinDiskModal();
       this.setEditorTab('asm');
       this.debugLogger.info('DISK', `ASM自動読込: "${mainAsm.name}" (${this.state.asmLineCount}行)`);
@@ -5235,7 +5102,6 @@ class RetroBasicDojoApp {
       (extractedArchiveCount > 0 || options.source !== 'bindisk');
 
     if (mainBin && shouldAutoLaunchBin) {
-      this.enterWorkspaceIfOnTitle();
       this.closeBinDiskModal();
 
       // If current editor already references this .BIN via BLOAD and it was a loose single drop, just run current code
@@ -5752,8 +5618,6 @@ class RetroBasicDojoApp {
         this.interpreter.setGamepadState(port, dir, trigA, trigB),
       pressKey: (key: string) => this.interpreter.pushInkey(key),
       toggleFullscreen: (enable?: boolean) => this.toggleFullscreen(enable),
-      openPopoutWindow: () => this.openPopoutWindow(),
-      closePopoutWindow: () => this.closePopoutWindow(),
       toggleCrispDisplay: (enable?: boolean) => this.toggleCrispDisplay(enable),
       setDisplayOutputMode: (mode: DisplayOutputMode) => this.setDisplayOutputMode(mode),
       applyAutoFixes: () => this.applyAutoFixes(),
@@ -5805,6 +5669,8 @@ class RetroBasicDojoApp {
       },
       saveProgramFile: () => this.saveProgramFile(),
       buildProjectZip: () => this.buildProjectZip(),
+      setPaneSizes: (col: number, row: number) => this.applyPaneSizes(col, row, true),
+      resetPaneSizes: () => this.resetPaneSizes('both', false),
     };
   }
 }

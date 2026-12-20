@@ -89,8 +89,9 @@ export interface AppGameState {
   activeAsmDoc?: string | null;
   debugLogCount?: number;
   debugLogOpen?: boolean;
-  popoutOpen?: boolean;
   renderedFrames?: number;
+  splitCol?: number;
+  splitRow?: number;
 }
 
 export interface GameHandle {
@@ -130,8 +131,6 @@ export interface GameHandle {
   setGamepad?(port: 1 | 2, dir: number, trigA: boolean, trigB?: boolean): void;
   pressKey?(key: string): void;
   toggleFullscreen?(enable?: boolean): void;
-  openPopoutWindow?(): boolean;
-  closePopoutWindow?(): void;
   toggleCrispDisplay?(enable?: boolean): void;
   setDisplayOutputMode?(mode: DisplayOutputMode): void;
   applyAutoFixes?(): void;
@@ -158,6 +157,8 @@ export interface GameHandle {
     bytes: Uint8Array;
     asmErrorCount: number;
   } | null;
+  setPaneSizes?(col: number, row: number): void;
+  resetPaneSizes?(): void;
 }
 
 declare global {

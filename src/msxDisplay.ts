@@ -1518,34 +1518,6 @@ export class MsxDisplay {
   }
 
   /**
-   * Copies the current MSX screen frame onto an external canvas (e.g. a pop-out window).
-   */
-  public mirrorToCanvas(
-    targetCanvas: HTMLCanvasElement,
-    targetCtx: CanvasRenderingContext2D
-  ): boolean {
-    try {
-      if (!this.hasRenderedFrame || this.frameCanvas.width === 0 || this.frameCanvas.height === 0) {
-        this.syncCanvasBufferSize();
-        this.renderNowInternal();
-        this.hasRenderedFrame = true;
-      }
-      const w = this.frameCanvas.width;
-      const h = this.frameCanvas.height;
-      if (w <= 0 || h <= 0) return false;
-      if (targetCanvas.width !== w || targetCanvas.height !== h) {
-        targetCanvas.width = w;
-        targetCanvas.height = h;
-      }
-      targetCtx.imageSmoothingEnabled = this.hqSmoothEnabled;
-      targetCtx.drawImage(this.frameCanvas, 0, 0, w, h);
-      return true;
-    } catch {
-      return false;
-    }
-  }
-
-  /**
    * Draws an HQ framebuffer onto the offscreen 2D frame context.
    * Uses the offscreen WebGL curve shader when healthy, and falls back immediately
    * to pure Canvas 2D smooth upscaling on any WebGL unavailability or draw error.
