@@ -469,6 +469,9 @@ export class BasicInterpreter {
   private ppiPortC = 0;
   private ppiControl = 0x82;
   private activeZ80Task: ActiveZ80Task | null = null;
+  private z80RasterSliceStartStep = 0;
+  private z80RasterSliceBudget = 0;
+  private z80RasterSliceActive = false;
   private completedUsrResults: Array<{
     line: number;
     stmt: number;
@@ -1929,7 +1932,10 @@ export class BasicInterpreter {
 
     this.hostFrameTicks++;
     this.timeTicks = (this.timeTicks + 1) & 0xffff;
-    this.display.signalVBlank();
+    // When a Z80 routine is running with interrupts disabled (DI), VBlank F (S#0 bit 7)
+    // is latched at scanline 192 inside the frame slice rather than pre-set at scanline 0.
+    const deferVBlankToRaster = this.activeZ80Task !== null && !this.z80.iff1;
+    this.display.signalVBlank(!deferVBlankToRaster);
     this.syncSystemWorkAreaToRam();
     this.vblankInterruptPending = true;
     if (this.z80.iff1) {
@@ -4936,8 +4942,16 @@ export class BasicInterpreter {
         ? stkTop
         : 0xf180;
 
+    const budget = this.getZ80FrameStepBudget();
     this.z80.beginSubroutine(start16, initialSp);
-    const slice = this.z80.stepSlice(this.getZ80FrameStepBudget());
+    this.z80RasterSliceStartStep = this.z80.stepCount;
+    this.z80RasterSliceBudget = budget;
+    this.z80RasterSliceActive = true;
+    this.display.beginRasterFrame();
+    const slice = this.z80.stepSlice(budget);
+    this.syncZ80RasterScanline();
+    this.z80RasterSliceActive = false;
+    this.display.endRasterFrame();
 
     if (slice.status === 'returned' || slice.status === 'halted') {
       return this.finalizeZ80Task(
@@ -4976,11 +4990,26 @@ export class BasicInterpreter {
     return 0;
   }
 
+  private syncZ80RasterScanline(): void {
+    if (!this.z80RasterSliceActive || this.z80RasterSliceBudget <= 0) return;
+    const elapsed = Math.max(0, this.z80.stepCount - this.z80RasterSliceStartStep);
+    const scanline = Math.min(261, Math.floor((elapsed * 262) / this.z80RasterSliceBudget));
+    this.display.updateRasterScanline(scanline);
+  }
+
   private stepActiveZ80Task(): void {
     const task = this.activeZ80Task;
     if (!task) return;
 
-    const slice = this.z80.stepSlice(this.getZ80FrameStepBudget());
+    const budget = this.getZ80FrameStepBudget();
+    this.z80RasterSliceStartStep = this.z80.stepCount;
+    this.z80RasterSliceBudget = budget;
+    this.z80RasterSliceActive = true;
+    this.display.beginRasterFrame();
+    const slice = this.z80.stepSlice(budget);
+    this.syncZ80RasterScanline();
+    this.z80RasterSliceActive = false;
+    this.display.endRasterFrame();
     task.totalSteps += slice.steps;
     task.frames++;
 
@@ -5431,6 +5460,7 @@ export class BasicInterpreter {
       case 0x98:
         return this.display.readVdpData();
       case 0x99:
+        this.syncZ80RasterScanline();
         return this.display.readVdpStatus();
       case 0xa2:
         if (this.psgRegLatch === 14) {
@@ -5499,7 +5529,8 @@ export class BasicInterpreter {
         this.display.writeVdpData(v);
         break;
       case 0x99: {
-        const deferRender = this.activeZ80Task !== null;
+        this.syncZ80RasterScanline();
+        const deferRender = this.activeZ80Task !== null || this.z80RasterSliceActive;
         const res = this.display.writeVdpControl(v, deferRender);
         if (res) {
           if (res.kind === 'reg') {
@@ -5530,7 +5561,8 @@ export class BasicInterpreter {
         break;
       }
       case 0x9b:
-        this.display.writeVdpIndirect(v, this.activeZ80Task !== null);
+        this.syncZ80RasterScanline();
+        this.display.writeVdpIndirect(v, this.activeZ80Task !== null || this.z80RasterSliceActive);
         break;
       case 0xa0:
         this.psgRegLatch = v & 0x0f;
@@ -6609,6 +6641,7 @@ export class BasicInterpreter {
         this.writeQueueByte(cpu.a, cpu.e);
         return true;
       case 0x013e: // RDVDP: read VDP status register
+        this.syncZ80RasterScanline();
         cpu.a = this.display.readVdpStatus() & 0xff;
         return true;
       case 0x0141: // SNSMAT: A = key matrix row (0..10) -> A = active-low 8-bit key state

@@ -27,6 +27,20 @@ interface SpritePlane {
   colorSet?: boolean;
 }
 
+interface RasterSplitState {
+  y: number;
+  screenMode: number;
+  r0: number;
+  r1: number;
+  r2: number;
+  r3: number;
+  r4: number;
+  r7: number;
+  r8: number;
+  r10: number;
+  vramExtendedColor: boolean;
+}
+
 // Precomputed RGB palette matching MSX_COLORS (0..15)
 const MSX_RGB: Array<[number, number, number]> = MSX_COLORS.map((c) => {
   const hex = c.hex.replace('#', '');
@@ -645,8 +659,17 @@ export class MsxDisplay {
   public spriteSize = 0; // 0: 8x8, 1: 8x8x2, 2: 16x16, 3: 16x16x2
   private spritePlanes: SpritePlane[] = [];
   private hasActiveSprites = false;
-  // TMS9918A VDP Status Register S#0 bit 5 (C = sprite collision), latched on VSync and cleared on read
+  // TMS9918A VDP Status Register S#0 bit 5 (C = sprite collision), latched on VSync or raster collision line and cleared on read
   private spriteCollisionLatched = false;
+  // Mid-frame raster scanline tracking (0..261: 0..191 visible, 192..261 VBlank) for Z80 raster-split demos
+  private rasterFrameActive = false;
+  private rasterScanline = 0;
+  private rasterCollisionY = -1;
+  private rasterCollisionDirty = false;
+  private rasterCollisionFired = false;
+  private rasterVBlankFired = false;
+  private rasterSplits: RasterSplitState[] = [];
+  private rasterSplitsForRender: RasterSplitState[] = [];
 
   public screenMode = 1;
   public kanjiMode: number | null = null;
@@ -1937,6 +1960,7 @@ export class MsxDisplay {
     this.initSprites();
     this.graphicTextOverlays = [];
     this.vectorLineOverlays = [];
+    this.rasterSplitsForRender = [];
     for (const page of this.gfxPages) page.fill(-1);
     if (m >= 5) {
       this.syncGfxPagesFromVram();
@@ -2155,8 +2179,10 @@ export class MsxDisplay {
   private s2HrToggle = false;
   private s2HrReadCount = 0;
 
-  public signalVBlank(): void {
-    this.vblankFlag = true;
+  public signalVBlank(setVBlankFlag = true): void {
+    if (setVBlankFlag) {
+      this.vblankFlag = true;
+    }
     this.s1FhPending = (this.vdpRegs[0] & 0x10) !== 0;
     this.s2VrPending = true;
     this.s2HrReadCount = 0;
@@ -2169,6 +2195,106 @@ export class MsxDisplay {
 
   public rearmS2Vr(): void {
     this.s2VrPending = true;
+  }
+
+  private captureRasterState(y: number): RasterSplitState {
+    return {
+      y,
+      screenMode: this.screenMode,
+      r0: this.vdpRegs[0],
+      r1: this.vdpRegs[1],
+      r2: this.vdpRegs[2],
+      r3: this.vdpRegs[3],
+      r4: this.vdpRegs[4],
+      r7: this.vdpRegs[7],
+      r8: this.vdpRegs[8],
+      r10: this.vdpRegs[10],
+      vramExtendedColor: this.vramExtendedColor,
+    };
+  }
+
+  private recordRasterSplit(y: number): void {
+    if (!this.rasterFrameActive || y >= MSX_HEIGHT) return;
+    const clampedY = Math.max(0, Math.min(MSX_HEIGHT - 1, y));
+    const snap = this.captureRasterState(clampedY);
+    const len = this.rasterSplits.length;
+    if (len > 0 && this.rasterSplits[len - 1].y === clampedY) {
+      this.rasterSplits[len - 1] = snap;
+    } else {
+      this.rasterSplits.push(snap);
+    }
+  }
+
+  public beginRasterFrame(): void {
+    this.rasterFrameActive = true;
+    this.rasterScanline = 0;
+    this.rasterCollisionY = this.findFirstSpriteCollisionY();
+    this.rasterCollisionDirty = false;
+    this.rasterCollisionFired = false;
+    this.rasterVBlankFired = false;
+    this.spriteCollisionLatched = false;
+    this.rasterSplits = [this.captureRasterState(0)];
+  }
+
+  public updateRasterScanline(scanline: number): void {
+    if (!this.rasterFrameActive) return;
+    const y = Math.max(this.rasterScanline, Math.min(261, Math.floor(scanline)));
+    this.rasterScanline = y;
+    if (!this.rasterCollisionFired) {
+      if (this.rasterCollisionDirty) {
+        this.rasterCollisionY = this.findFirstSpriteCollisionY();
+        this.rasterCollisionDirty = false;
+      }
+      if (
+        this.rasterCollisionY >= 0 &&
+        y >= this.rasterCollisionY &&
+        (this.vdpRegs[1] & 0x40) !== 0 &&
+        (this.vdpRegs[8] & 0x02) === 0
+      ) {
+        this.spriteCollisionLatched = true;
+        this.rasterCollisionFired = true;
+      }
+    }
+    if (!this.rasterVBlankFired && y >= MSX_HEIGHT) {
+      this.vblankFlag = true;
+      this.rasterVBlankFired = true;
+    }
+  }
+
+  public endRasterFrame(): void {
+    if (!this.rasterFrameActive) return;
+    this.rasterFrameActive = false;
+    if (this.rasterSplits.length > 1) {
+      // Verify at least two bands actually differ in mode/table/color/blank state and all are tile/multicolor modes
+      const first = this.rasterSplits[0];
+      let hasDiff = false;
+      let allSupported = true;
+      let anyVisible = false;
+      for (const b of this.rasterSplits) {
+        if ((b.r1 & 0x40) !== 0) anyVisible = true;
+        if (b.screenMode !== 1 && b.screenMode !== 2 && b.screenMode !== 3 && b.screenMode !== 4) {
+          allSupported = false;
+          break;
+        }
+        if (
+          b.screenMode !== first.screenMode ||
+          b.r0 !== first.r0 ||
+          b.r1 !== first.r1 ||
+          b.r2 !== first.r2 ||
+          b.r3 !== first.r3 ||
+          b.r4 !== first.r4 ||
+          b.r7 !== first.r7 ||
+          b.r8 !== first.r8 ||
+          b.r10 !== first.r10 ||
+          b.vramExtendedColor !== first.vramExtendedColor
+        ) {
+          hasDiff = true;
+        }
+      }
+      this.rasterSplitsForRender = hasDiff && allSupported && anyVisible ? this.rasterSplits.slice() : [];
+    } else {
+      this.rasterSplitsForRender = [];
+    }
   }
 
   public clearSprites(): void {
@@ -2286,7 +2412,7 @@ export class MsxDisplay {
     }
   }
 
-  private applyVdpModeBits(): boolean {
+  private applyVdpModeBits(deferRender = false): boolean {
     const m543 = this.vdpRegs[0] & 0x0e;
     const m12 = this.vdpRegs[1] & 0x18;
     let nextMode: number | null = null;
@@ -2310,14 +2436,14 @@ export class MsxDisplay {
     if (this.screenMode === 1 && nextMode === 2) {
       this.vramExtendedColor = true;
       this.vramCustomized = true;
-      this.render();
+      if (!deferRender) this.render();
       return true;
     }
 
     if (nextMode === this.screenMode) {
       if (this.screenMode === 1 && this.vramExtendedColor) {
         this.vramExtendedColor = false;
-        this.render();
+        if (!deferRender) this.render();
         return true;
       }
       return false;
@@ -2351,7 +2477,7 @@ export class MsxDisplay {
       this.vramExtendedColor = false;
     }
 
-    this.render();
+    if (!deferRender) this.render();
     return true;
   }
 
@@ -2362,21 +2488,26 @@ export class MsxDisplay {
       const prevVal = this.vdpRegs[r];
       this.vdpRegs[r] = v;
       if (r === 0) {
-        if (!this.applyVdpModeBits() && this.screenMode === 1) {
+        if (!this.applyVdpModeBits(deferRender) && this.screenMode === 1) {
           this.vramExtendedColor = (v & 0x06) !== 0;
           if (this.vramExtendedColor) {
             this.vramCustomized = true;
           }
           if (!deferRender) this.render();
         }
+        if (this.rasterFrameActive) this.recordRasterSplit(this.rasterScanline);
       } else if (r === 1) {
         this.spriteSize = v & 0x03;
-        const modeChanged = this.applyVdpModeBits();
+        const modeChanged = this.applyVdpModeBits(deferRender);
         const is16 = this.spriteSize >= 2;
         const satBase = this.getSpriteAttrBase();
         for (let i = 0; i < 32; i++) {
           const rawPat = this.vram[(satBase + i * 4 + 2) & 0x1ffff];
           this.spritePlanes[i].pattern = is16 ? rawPat >> 2 : rawPat;
+        }
+        if (this.rasterFrameActive) {
+          this.rasterCollisionDirty = true;
+          this.recordRasterSplit(this.rasterScanline);
         }
         const blankChanged = ((prevVal ^ v) & 0x40) !== 0;
         if (!modeChanged && !deferRender && (this.hasActiveSprites || blankChanged)) {
@@ -2394,15 +2525,19 @@ export class MsxDisplay {
           this.vramCustomized = true;
           if (!deferRender) this.render();
         }
+        if (this.rasterFrameActive) this.recordRasterSplit(this.rasterScanline);
       } else if (r === 3 || r === 4 || r === 10) {
         if (this.screenMode === 1 || this.screenMode === 2 || this.screenMode === 3 || this.screenMode === 4) {
           this.vramCustomized = true;
           if (!deferRender) this.render();
         }
+        if (this.rasterFrameActive) this.recordRasterSplit(this.rasterScanline);
       } else if (r === 5 || r === 11) {
         this.syncSpritePlanesFromVram();
+        if (this.rasterFrameActive) this.rasterCollisionDirty = true;
         if (!deferRender) this.render();
       } else if (r === 6) {
+        if (this.rasterFrameActive) this.rasterCollisionDirty = true;
         if (!deferRender && this.hasActiveSprites) {
           this.render();
         }
@@ -2413,9 +2548,14 @@ export class MsxDisplay {
           this.fgColor = (v >> 4) & 0x0f;
         }
         this.syncBorderColor();
+        if (this.rasterFrameActive) this.recordRasterSplit(this.rasterScanline);
         if (!deferRender) this.render();
       } else if (r === 8) {
         // R#8 (BASIC VDP(9)): Bit 5 = TP (color 0 opaque), Bit 1 = SPD (sprites disabled)
+        if (this.rasterFrameActive) {
+          this.rasterCollisionDirty = true;
+          this.recordRasterSplit(this.rasterScanline);
+        }
         if (!deferRender) this.render();
       } else if (r === 9) {
         // R#9 (BASIC VDP(10)): Bit 7 = LN (1=212 lines, 0=192 lines), Bit 3 = IL, Bit 2 = EO
@@ -2707,6 +2847,7 @@ export class MsxDisplay {
           sp.colorSet = true;
         }
         this.hasActiveSprites = true;
+        if (this.rasterFrameActive) this.rasterCollisionDirty = true;
       }
     } else if (inDispNt || inPrintNt || (a >= 0x1800 && a < 0x1b00)) {
       // Name table write: render via VRAM tiles in SCREEN 1/2/3/4
@@ -2723,6 +2864,11 @@ export class MsxDisplay {
           this.vramExtendedColor = true;
           this.syncScreen2VramByteToGfx(a & 0x1fff);
         }
+      }
+    } else if (this.rasterFrameActive) {
+      const sptBase = this.getSpritePatternBase();
+      if (a >= sptBase && a < sptBase + 0x800) {
+        this.rasterCollisionDirty = true;
       }
     }
   }
@@ -2934,10 +3080,14 @@ export class MsxDisplay {
     const sReg = this.vdpRegs[15] & 0x0f;
     switch (sReg) {
       case 0: {
-        // S#0: Bit 7 = VBlank flag (cleared on read), Bit 5 = sprite collision (cleared on read)
+        // S#0: Bit 7 = VBlank flag (cleared on read), Bit 5 = sprite collision (cleared on read).
+        // During an active Z80 raster frame, bit 5 is latched once at the scanline where colliding
+        // sprite pixels actually overlap and stays cleared after read until the next frame.
         const vb = this.vblankFlag ? 0x80 : 0x00;
         this.vblankFlag = false;
-        const hit = this.spriteCollisionLatched || this.checkSpriteCollision();
+        const hit = this.rasterFrameActive
+          ? this.spriteCollisionLatched
+          : this.spriteCollisionLatched || this.checkSpriteCollision();
         this.spriteCollisionLatched = false;
         return vb | (hit ? 0x20 : 0x00);
       }
@@ -6088,6 +6238,180 @@ export class MsxDisplay {
     return false;
   }
 
+  /**
+   * Returns the first visible scanline (0..visH-1) where two active sprites have overlapping
+   * opaque pixels, or -1 if no sprites collide. Used to latch S#0 bit 5 (C) at the exact raster
+   * line for mid-frame screen-split demos.
+   */
+  public findFirstSpriteCollisionY(): number {
+    if (!this.hasActiveSprites || (this.vdpRegs[8] & 0x02) !== 0) return -1;
+    const is16 = this.spriteSize >= 2;
+    const mag = this.spriteSize === 1 || this.spriteSize === 3 ? 2 : 1;
+    const size = (is16 ? 16 : 8) * mag;
+
+    const sentinelY = this.getSpriteEndSentinelY();
+    let maxPlane = 32;
+    for (let i = 0; i < 32; i++) {
+      if (this.spritePlanes[i].y === sentinelY) {
+        maxPlane = i;
+        break;
+      }
+    }
+
+    const visH = this.screenMode >= 5 ? this.gfxHeight : MSX_HEIGHT;
+    const vScroll = this.screenMode >= 5 ? (this.vdpRegs[23] & 0xff) : 0;
+    const active: Array<{ sp: SpritePlane; x: number; y: number }> = [];
+    for (let i = 0; i < maxPlane; i++) {
+      const sp = this.spritePlanes[i];
+      const by = this.getEffectiveSpriteY((sp.y - vScroll) & 0xff) + 1;
+      if (by >= visH || by <= -size) continue;
+      if (this.screenMode >= 4 && !this.hasMode2SpriteColor(i)) continue;
+      active.push({ sp, x: sp.x, y: by });
+    }
+
+    let firstY = -1;
+    for (let a = 0; a < active.length; a++) {
+      const sa = active[a];
+      for (let b = a + 1; b < active.length; b++) {
+        const sb = active[b];
+        if (Math.abs(sa.x - sb.x) >= size || Math.abs(sa.y - sb.y) >= size) {
+          continue;
+        }
+        const ox0 = Math.max(0, Math.max(sa.x, sb.x));
+        const ox1 = Math.min(MSX_WIDTH, Math.min(sa.x + size, sb.x + size));
+        const oy0 = Math.max(0, Math.max(sa.y, sb.y));
+        const oy1 = Math.min(visH, Math.min(sa.y + size, sb.y + size));
+        const limitY = firstY >= 0 ? Math.min(oy1, firstY) : oy1;
+        for (let sy = oy0; sy < limitY; sy++) {
+          const lay = sy - sa.y;
+          const lby = sy - sb.y;
+          for (let sx = ox0; sx < ox1; sx++) {
+            if (
+              this.getSpritePixel(sa.sp, sx - sa.x, lay, is16, mag) &&
+              this.getSpritePixel(sb.sp, sx - sb.x, lby, is16, mag)
+            ) {
+              firstY = sy;
+              break;
+            }
+          }
+          if (firstY === sy) break;
+        }
+      }
+    }
+    return firstY;
+  }
+
+  /**
+   * Renders a 256x192 frame with mid-frame VDP register changes (e.g. SCREEN 3 multicolor top
+   * split into SCREEN 1 Graphic1 text bottom via sprite-collision polling).
+   */
+  private renderRasterSplitToBuffer(bands: RasterSplitState[]): void {
+    const data = this.vdpImageData.data;
+    let bandIdx = 0;
+    const numBands = bands.length;
+
+    for (let sy = 0; sy < MSX_HEIGHT; sy++) {
+      while (bandIdx + 1 < numBands && bands[bandIdx + 1].y <= sy) {
+        bandIdx++;
+      }
+      const band = bands[bandIdx];
+      const bdRgb = this.paletteRgb[band.r7 & 0x0f] ?? MSX_RGB[0];
+
+      if ((band.r1 & 0x40) === 0) {
+        let dst = sy * MSX_WIDTH * 4;
+        for (let sx = 0; sx < MSX_WIDTH; sx++) {
+          data[dst] = bdRgb[0];
+          data[dst + 1] = bdRgb[1];
+          data[dst + 2] = bdRgb[2];
+          data[dst + 3] = 255;
+          dst += 4;
+        }
+        continue;
+      }
+
+      const tileY = sy >> 3;
+      const py = sy & 7;
+
+      if (band.screenMode === 3) {
+        const color0Opaque = (band.r8 & 0x20) !== 0;
+        const pntBase = (band.r2 & 0x7f) * 0x400;
+        const pgtBase = (band.r4 & 0x3f) * 0x800;
+        const subRow = (tileY & 3) * 2 + (py >= 4 ? 1 : 0);
+        const pntRow = pntBase + tileY * COLS;
+        let dst = sy * MSX_WIDTH * 4;
+
+        for (let tileX = 0; tileX < COLS; tileX++) {
+          const ch = this.vram[(pntRow + tileX) & 0x1ffff];
+          const byte = this.vram[(pgtBase + ch * 8 + subRow) & 0x1ffff];
+          const cLeft = (byte >> 4) & 0x0f;
+          const cRight = byte & 0x0f;
+          const rgbL = !color0Opaque && cLeft === 0 ? bdRgb : (this.paletteRgb[cLeft] ?? bdRgb);
+          const rgbR = !color0Opaque && cRight === 0 ? bdRgb : (this.paletteRgb[cRight] ?? bdRgb);
+          for (let px = 0; px < 4; px++) {
+            data[dst] = rgbL[0];
+            data[dst + 1] = rgbL[1];
+            data[dst + 2] = rgbL[2];
+            data[dst + 3] = 255;
+            dst += 4;
+          }
+          for (let px = 0; px < 4; px++) {
+            data[dst] = rgbR[0];
+            data[dst + 1] = rgbR[1];
+            data[dst + 2] = rgbR[2];
+            data[dst + 3] = 255;
+            dst += 4;
+          }
+        }
+      } else {
+        const useExtendedColor =
+          band.screenMode === 2 || band.screenMode === 4 || band.vramExtendedColor;
+        const nameTableBase = ((band.r2 & 0x7f) * 0x0400) & 0x1ffff;
+        const patTableBase = useExtendedColor
+          ? ((band.r4 & 0x3c) * 0x0800) & 0x1ffff
+          : ((band.r4 & 0x3f) * 0x0800) & 0x1ffff;
+        const colHigh = (band.r10 & 0x07) << 14;
+        const colTableBase = useExtendedColor
+          ? (colHigh | ((band.r3 & 0x80) !== 0 ? 0x2000 : 0x0000)) & 0x1ffff
+          : (colHigh | ((band.r3 & 0xff) * 0x0040)) & 0x1ffff;
+        const third = tileY >> 3;
+        const patBankOffset = useExtendedColor ? (third & (band.r4 & 0x03)) * 0x0800 : 0;
+        const colBankOffset = useExtendedColor ? (third & ((band.r3 >> 5) & 0x03)) * 0x0800 : 0;
+        const bgRgb =
+          band.screenMode === 2 || band.screenMode === 4
+            ? (band.r8 & 0x20) !== 0
+              ? this.getColorRgb(0)
+              : bdRgb
+            : bdRgb;
+
+        const pntRow = nameTableBase + tileY * COLS;
+        let dst = sy * MSX_WIDTH * 4;
+        for (let tileX = 0; tileX < COLS; tileX++) {
+          const ch = this.vram[(pntRow + tileX) & 0x1ffff];
+          const patByte = this.vram[(patTableBase + patBankOffset + ch * 8 + py) & 0x1ffff];
+          const colByte = useExtendedColor
+            ? this.vram[(colTableBase + colBankOffset + ch * 8 + py) & 0x1ffff]
+            : this.vram[(colTableBase + (ch >> 3)) & 0x1ffff];
+          const fgIdx = (colByte >> 4) & 0x0f;
+          const bgIdx = colByte & 0x0f;
+          const fgRgb = fgIdx === 0 ? bgRgb : (this.paletteRgb[fgIdx] ?? bgRgb);
+          const cellBgRgb = bgIdx === 0 ? bgRgb : (this.paletteRgb[bgIdx] ?? bgRgb);
+          for (let bit = 0; bit < 8; bit++) {
+            const rgb = (patByte & (0x80 >> bit)) !== 0 ? fgRgb : cellBgRgb;
+            data[dst] = rgb[0];
+            data[dst + 1] = rgb[1];
+            data[dst + 2] = rgb[2];
+            data[dst + 3] = 255;
+            dst += 4;
+          }
+        }
+      }
+    }
+
+    if (this.hasActiveSprites && (this.vdpRegs[8] & 0x02) === 0) {
+      this.renderVramAndSpritesToBuffer(false);
+    }
+  }
+
   public tickCursor(dtSec: number): void {
     const prev = Math.floor(this.cursorBlinkPhase * 2);
     this.cursorBlinkPhase += dtSec;
@@ -7590,6 +7914,30 @@ export class MsxDisplay {
     }
     const canvasW = this.frameCanvas.width;
     const canvasH = this.frameCanvas.height;
+
+    // Mid-frame raster split (e.g. SCREEN 3 multicolor top + SCREEN 1 text bottom via sprite collision)
+    if (this.rasterSplitsForRender.length > 1) {
+      this.ensureVdpBuffer(MSX_HEIGHT);
+      this.renderRasterSplitToBuffer(this.rasterSplitsForRender);
+      if (hq) {
+        const vdpHash = this.hashPixels32(this.vdpData32);
+        this.blitHqBuffer(
+          this.vdpImageData.data,
+          this.vdpCanvas,
+          MSX_WIDTH,
+          MSX_HEIGHT,
+          ctx,
+          canvasW,
+          canvasH,
+          vdpHash,
+          () => this.vdpCtx.putImageData(this.vdpImageData, 0, 0)
+        );
+      } else {
+        this.vdpCtx.putImageData(this.vdpImageData, 0, 0);
+        ctx.drawImage(this.vdpCanvas, 0, 0, canvasW, canvasH);
+      }
+      return;
+    }
 
     // VDP R#1 bit 6 (BL): 0 = display disabled/blanked (DISSCR), fill with border color
     if ((this.vdpRegs[1] & 0x40) === 0) {
