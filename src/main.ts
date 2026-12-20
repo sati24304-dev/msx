@@ -171,7 +171,7 @@ class RetroBasicDojoApp {
   private guideTabs = Array.from(document.querySelectorAll<HTMLButtonElement>('.guide-tab'));
 
   private paneOutput = document.getElementById('pane-output') as HTMLElement;
-  private crtFrame = document.getElementById('crt-frame') as HTMLElement;
+  private msxScreenStage = document.getElementById('msx-screen-stage') as HTMLElement;
   private msxCanvas = document.getElementById('msx-canvas') as HTMLCanvasElement;
   private msxLed = document.getElementById('msx-led') as HTMLElement;
   private msxScreenMode = document.getElementById('msx-screen-mode') as HTMLElement;
@@ -186,7 +186,7 @@ class RetroBasicDojoApp {
   private btnDebugCopy = document.getElementById('btn-debug-copy') as HTMLButtonElement;
   private btnDebugClear = document.getElementById('btn-debug-clear') as HTMLButtonElement;
   private btnDebugClose = document.getElementById('btn-debug-close') as HTMLButtonElement;
-  private btnPopout = document.getElementById('btn-popout') as HTMLButtonElement | null;
+  private btnPopout = document.getElementById('btn-subwin') as HTMLButtonElement | null;
   private btnFullscreen = document.getElementById('btn-fullscreen') as HTMLButtonElement;
   private btnFsRun = document.getElementById('btn-fs-run') as HTMLButtonElement;
   private btnFsStop = document.getElementById('btn-fs-stop') as HTMLButtonElement;
@@ -236,6 +236,7 @@ class RetroBasicDojoApp {
   private popoutModeEl: HTMLElement | null = null;
   private popoutMirrorScheduled = false;
   private displayOutputMode: DisplayOutputMode = 'standard';
+  private lastVisibilityCheckAt = 0;
   private crispDisplayEnabled = false;
   private colorCodingEnabled = false;
   private nodeViewEnabled = false;
@@ -841,8 +842,8 @@ class RetroBasicDojoApp {
     });
 
     // Clicking the MSX border area around the canvas also releases editor focus for keyboard play
-    this.crtFrame.addEventListener('pointerdown', (e) => {
-      if (e.target === this.crtFrame && document.activeElement instanceof HTMLElement) {
+    this.msxScreenStage.addEventListener('pointerdown', (e) => {
+      if (e.target === this.msxScreenStage && document.activeElement instanceof HTMLElement) {
         document.activeElement.blur();
       }
     });
@@ -1422,6 +1423,7 @@ class RetroBasicDojoApp {
     this.state.screen = 'playing';
     document.getElementById('app')?.classList.remove('on-title');
     this.titleOverlay.classList.add('hidden');
+    this.ensureMsxScreenVisible();
     // Automatically run the welcome sample so the bottom-right MSX screen comes alive right away!
     this.runProgram();
     this.display.forceRedraw();
@@ -3064,13 +3066,13 @@ class RetroBasicDojoApp {
     this.nodeViewContainer.innerHTML = '';
 
     const banner = document.createElement('div');
-    banner.className = 'node-view-banner';
+    banner.className = 'node-view-info';
     banner.innerHTML = `<span><strong>🧩 役割別ノード表示</strong>（全${nodes.length}ノード）— カードをクリックするとその場で編集できます</span><span>Ctrl+Enter で反映 / Esc でキャンセル</span>`;
     this.nodeViewContainer.appendChild(banner);
 
     if (nodes.length === 0) {
       const empty = document.createElement('div');
-      empty.className = 'node-view-banner';
+      empty.className = 'node-view-info';
       empty.textContent = 'コードがまだありません。下のボタンから最初のノードを追加できます。';
       this.nodeViewContainer.appendChild(empty);
     }
@@ -3535,13 +3537,13 @@ class RetroBasicDojoApp {
     this.nodeViewContainer.innerHTML = '';
 
     const banner = document.createElement('div');
-    banner.className = 'node-view-banner';
+    banner.className = 'node-view-info';
     banner.innerHTML = `<span><strong>🧩 ASM 役割別ノード表示</strong>（全${nodes.length}ノード）— ラベル・セクションごとに分割、クリックで直接編集</span><span>Ctrl+Enter で反映 / Esc でキャンセル</span>`;
     this.nodeViewContainer.appendChild(banner);
 
     if (nodes.length === 0) {
       const empty = document.createElement('div');
-      empty.className = 'node-view-banner';
+      empty.className = 'node-view-info';
       empty.textContent =
         'ASMコードがまだありません。「🧪 ASMサンプル」または下のボタンからノードを追加できます。';
       this.nodeViewContainer.appendChild(empty);
@@ -4197,7 +4199,7 @@ class RetroBasicDojoApp {
     this.state.crispDisplayEnabled = isHq;
     this.state.crispScale = isHq ? 4 : 2;
 
-    this.crtFrame.classList.toggle('is-crisp', isHq);
+    this.msxScreenStage.classList.toggle('is-crisp', isHq);
     this.btnCrispMode.classList.toggle('active', isHq);
     this.btnCrispMode.setAttribute('aria-pressed', isHq ? 'true' : 'false');
     this.btnCrispMode.textContent = isHq ? '✨ 高画質' : '表示: 標準2D';
@@ -4309,7 +4311,7 @@ class RetroBasicDojoApp {
       display: flex;
       flex-direction: column;
     }
-    .popout-bar {
+    .subwin-bar {
       display: flex;
       align-items: center;
       justify-content: space-between;
@@ -4319,18 +4321,18 @@ class RetroBasicDojoApp {
       border-bottom: 1px solid #2c417d;
       flex-shrink: 0;
     }
-    .popout-title-group {
+    .subwin-title-group {
       display: flex;
       align-items: center;
       gap: 8px;
       min-width: 0;
     }
-    .popout-title {
+    .subwin-title {
       font-size: 13px;
       font-weight: 800;
       white-space: nowrap;
     }
-    .popout-badge {
+    .subwin-badge {
       font-family: monospace;
       font-size: 11px;
       font-weight: 700;
@@ -4340,14 +4342,14 @@ class RetroBasicDojoApp {
       color: #9ec5ff;
       white-space: nowrap;
     }
-    .popout-status {
+    .subwin-status {
       font-family: monospace;
       font-size: 11px;
       font-weight: 700;
       color: #3ee4ff;
       white-space: nowrap;
     }
-    .popout-close {
+    .subwin-close {
       background: #3d2140;
       color: #ffd0d9;
       border: 1px solid #8a435a;
@@ -4357,11 +4359,11 @@ class RetroBasicDojoApp {
       font-weight: 800;
       cursor: pointer;
     }
-    .popout-close:hover {
+    .subwin-close:hover {
       background: #5c2848;
       color: #ffffff;
     }
-    .popout-stage {
+    .subwin-stage {
       flex: 1 1 auto;
       min-height: 0;
       width: 100%;
@@ -4371,7 +4373,7 @@ class RetroBasicDojoApp {
       padding: 10px;
       background: #050914;
     }
-    #msx-popout-canvas {
+    #msx-subwin-canvas {
       display: block;
       width: min(100%, calc((100vh - 84px) * 4 / 3));
       height: auto;
@@ -4385,7 +4387,7 @@ class RetroBasicDojoApp {
       image-rendering: pixelated;
       image-rendering: crisp-edges;
     }
-    .popout-hint {
+    .subwin-hint {
       padding: 4px 10px;
       text-align: center;
       font-size: 11px;
@@ -4397,23 +4399,23 @@ class RetroBasicDojoApp {
   </style>
 </head>
 <body>
-  <header class="popout-bar">
-    <div class="popout-title-group">
-      <span class="popout-title">MSX 実行画面（別窓）</span>
-      <span id="popout-mode" class="popout-badge">SCREEN 1</span>
-      <span id="popout-status" class="popout-status">READY</span>
+  <header class="subwin-bar">
+    <div class="subwin-title-group">
+      <span class="subwin-title">MSX 実行画面（別窓）</span>
+      <span id="subwin-mode" class="subwin-badge">SCREEN 1</span>
+      <span id="subwin-status" class="subwin-status">READY</span>
     </div>
-    <button id="popout-close-btn" class="popout-close" type="button">✕ 閉じる</button>
+    <button id="subwin-close-btn" class="subwin-close" type="button">✕ 閉じる</button>
   </header>
-  <main class="popout-stage">
-    <canvas id="msx-popout-canvas" width="512" height="384" aria-label="MSX 出力スクリーン（別窓）"></canvas>
+  <main class="subwin-stage" style="display: flex;">
+    <canvas id="msx-subwin-canvas" width="512" height="384" aria-label="MSX 出力スクリーン（別窓）" style="display: block;"></canvas>
   </main>
-  <footer class="popout-hint">このウィンドウをクリックするとキーボード操作がそのままMSXに届きます</footer>
+  <footer class="subwin-hint">このウィンドウをクリックするとキーボード操作がそのままMSXに届きます</footer>
 </body>
 </html>`);
       doc.close();
 
-      const canvas = doc.getElementById('msx-popout-canvas') as HTMLCanvasElement | null;
+      const canvas = doc.getElementById('msx-subwin-canvas') as HTMLCanvasElement | null;
       const ctx = canvas?.getContext('2d') ?? null;
       if (!canvas || !ctx) {
         win.close();
@@ -4424,11 +4426,11 @@ class RetroBasicDojoApp {
       this.popoutWin = win;
       this.popoutCanvas = canvas;
       this.popoutCtx = ctx;
-      this.popoutModeEl = doc.getElementById('popout-mode');
-      this.popoutStatusEl = doc.getElementById('popout-status');
+      this.popoutModeEl = doc.getElementById('subwin-mode');
+      this.popoutStatusEl = doc.getElementById('subwin-status');
       this.state.popoutOpen = true;
 
-      const closeBtn = doc.getElementById('popout-close-btn');
+      const closeBtn = doc.getElementById('subwin-close-btn');
       closeBtn?.addEventListener('click', () => {
         this.closePopoutWindow();
       });
@@ -4867,6 +4869,11 @@ class RetroBasicDojoApp {
       // Standard HTML5 2D game loop: always present the latest MSX frame to #msx-canvas
       this.display.present();
 
+      if (this.state.screen !== 'title' && now - this.lastVisibilityCheckAt >= 1000) {
+        this.lastVisibilityCheckAt = now;
+        this.ensureMsxScreenVisible();
+      }
+
       if (this.debugLogDirty) {
         this.syncDebugLogUi();
       }
@@ -4878,6 +4885,43 @@ class RetroBasicDojoApp {
       window.requestAnimationFrame(tick);
     };
     window.requestAnimationFrame(tick);
+  }
+
+  /**
+   * Guards the MSX execution screen against external cosmetic CSS rules
+   * (e.g., browser extensions / ad blockers injecting display:none or visibility:hidden).
+   */
+  private ensureMsxScreenVisible(): void {
+    if (this.state.screen === 'title') return;
+    const targets: Array<{ el: HTMLElement | null; expectedDisplay: string; allowMaxHeightReset?: boolean }> = [
+      { el: this.paneOutput, expectedDisplay: 'flex' },
+      { el: this.msxScreenStage, expectedDisplay: 'flex', allowMaxHeightReset: true },
+      { el: this.msxCanvas, expectedDisplay: 'block' },
+    ];
+    let restored = false;
+    for (const { el, expectedDisplay, allowMaxHeightReset } of targets) {
+      if (!el) continue;
+      const cs = window.getComputedStyle(el);
+      if (cs.display === 'none') {
+        el.style.setProperty('display', expectedDisplay, 'important');
+        restored = true;
+      }
+      if (cs.visibility === 'hidden' || cs.visibility === 'collapse') {
+        el.style.setProperty('visibility', 'visible', 'important');
+        restored = true;
+      }
+      if (cs.opacity === '0') {
+        el.style.setProperty('opacity', '1', 'important');
+        restored = true;
+      }
+      if (allowMaxHeightReset && cs.maxHeight === '0px') {
+        el.style.setProperty('max-height', 'none', 'important');
+        restored = true;
+      }
+    }
+    if (restored) {
+      this.display.forceRedraw();
+    }
   }
 
   public openBinDiskModal(): void {
@@ -4901,6 +4945,7 @@ class RetroBasicDojoApp {
     this.state.screen = 'playing';
     document.getElementById('app')?.classList.remove('on-title');
     this.titleOverlay.classList.add('hidden');
+    this.ensureMsxScreenVisible();
     this.display.forceRedraw();
   }
 

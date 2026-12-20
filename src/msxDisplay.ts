@@ -1003,9 +1003,9 @@ export class MsxDisplay {
 
   private syncBorderColor(): void {
     const hex = this.getBorderColorHex();
-    const crtFrame = this.canvas.closest('#crt-frame') as HTMLElement | null;
-    if (crtFrame) {
-      crtFrame.style.setProperty('--msx-border-color', hex);
+    const screenStage = this.canvas.closest('#msx-screen-stage') as HTMLElement | null;
+    if (screenStage) {
+      screenStage.style.setProperty('--msx-border-color', hex);
     }
   }
 
@@ -1023,7 +1023,7 @@ export class MsxDisplay {
     // Kept as a lightweight hygiene check; #msx-canvas is always the single visible canvas.
     const parent = this.canvas.parentElement;
     if (parent) {
-      const stray = parent.querySelectorAll('.msx-hq-gl-canvas, .crt-scanlines');
+      const stray = parent.querySelectorAll('.msx-hq-gl-canvas');
       for (const el of Array.from(stray)) {
         el.remove();
       }

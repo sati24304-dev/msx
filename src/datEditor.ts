@@ -1155,7 +1155,7 @@ export class DatEditorController {
     this.nodeViewEl.innerHTML = '';
 
     const banner = document.createElement('div');
-    banner.className = 'node-view-banner';
+    banner.className = 'node-view-info';
     banner.innerHTML = `<span><strong>🧩 DAT BASIC 役割別ノード表示</strong>（${this.selectedFileName ?? ''} · 全${nodes.length}ノード）— カードをクリックで編集</span><span>Ctrl+Enter で反映 / Esc でキャンセル</span>`;
     this.nodeViewEl.appendChild(banner);
 
@@ -1438,7 +1438,7 @@ export class DatEditorController {
     this.nodeViewEl.innerHTML = '';
 
     const banner = document.createElement('div');
-    banner.className = 'node-view-banner';
+    banner.className = 'node-view-info';
     banner.innerHTML = `<span><strong>🧩 DAT Z80 ASM 役割別ノード表示</strong>（${this.selectedFileName ?? ''} · 全${nodes.length}ノード）— カードをクリックで編集</span><span>Ctrl+Enter で反映 / Esc でキャンセル</span>`;
     this.nodeViewEl.appendChild(banner);
 

@@ -46,13 +46,13 @@
             <span id="msx-run-status" class="run-status">READY</span>
             <button id="btn-crisp-mode" class="output-crisp-btn" type="button" aria-pressed="false" title="出力方式を切替（標準2D ↔ 高画質）">表示: 標準2D</button>
             <button id="btn-debug-log" class="output-debug-btn" type="button" aria-pressed="false" title="Z80 / BIOS / VDP デバッグログを開閉">🐛 デバッグ<span id="debug-log-badge" class="debug-badge hidden">0</span></button>
-            <button id="btn-popout" class="output-popout-btn" type="button" aria-pressed="false" title="MSX実行画面を別ウィンドウでリアルタイム表示（キー入力にも対応）" aria-label="MSX実行画面を別ウィンドウで開く">↗ 別窓</button>
+            <button id="btn-subwin" class="output-subwin-btn" type="button" aria-pressed="false" title="MSX実行画面を別ウィンドウでリアルタイム表示（キー入力にも対応）" aria-label="MSX実行画面を別ウィンドウで開く">↗ 別窓</button>
             <button id="btn-fullscreen" class="output-fs-btn" type="button" title="実行画面を全画面表示 (実行中はShift+ESCで戻る)" aria-label="実行画面を全画面表示">⛶ 全画面</button>
           </div>
         </div>
 
-        <div class="crt-frame" id="crt-frame">
-          <canvas id="msx-canvas" width="512" height="384" aria-label="MSX 出力スクリーン"></canvas>
+        <div class="msx-screen-stage" id="msx-screen-stage" style="display: flex;">
+          <canvas id="msx-canvas" width="512" height="384" aria-label="MSX 出力スクリーン" style="display: block;"></canvas>
         </div>
 
         <!-- Collapsible Z80 / BIOS / VDP Debug Log Panel -->

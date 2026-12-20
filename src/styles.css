@@ -761,7 +761,7 @@ body {
   flex-shrink: 0;
 }
 
-.node-view-banner {
+.node-view-info {
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -775,7 +775,7 @@ body {
   color: #cfe0ff;
 }
 
-.node-view-banner strong {
+.node-view-info strong {
   color: var(--accent-cyan);
 }
 
@@ -1552,7 +1552,7 @@ body {
   color: #ffffff;
 }
 
-.output-popout-btn {
+.output-subwin-btn {
   background: #17345e;
   color: #dff4ff;
   border: 1px solid #3f82c9;
@@ -1566,24 +1566,24 @@ body {
   transition: background 0.12s, border-color 0.12s, color 0.12s, transform 0.08s;
 }
 
-.output-popout-btn:hover {
+.output-subwin-btn:hover {
   background: #214a85;
   border-color: var(--accent-cyan);
   color: #ffffff;
 }
 
-.output-popout-btn:active {
+.output-subwin-btn:active {
   transform: translateY(1px);
 }
 
-.output-popout-btn.active {
+.output-subwin-btn.active {
   background: linear-gradient(180deg, #1b6f63 0%, #145049 100%);
   border-color: #4ef2d2;
   color: #e8fff9;
   box-shadow: 0 0 0 1px rgba(78, 242, 210, 0.32);
 }
 
-.output-popout-btn.active:hover {
+.output-subwin-btn.active:hover {
   background: linear-gradient(180deg, #218577 0%, #19635a 100%);
   color: #ffffff;
 }
@@ -1677,14 +1677,14 @@ body {
   align-items: center;
 }
 
-.pane-output.is-fullscreen .crt-frame {
+.pane-output.is-fullscreen .msx-screen-stage {
   flex: 1 1 0;
   min-height: 0;
   padding: 12px;
   background: #040710;
 }
 
-.crt-frame {
+.msx-screen-stage {
   flex: 1 1 0;
   min-width: 0;
   min-height: 180px;
@@ -1709,7 +1709,7 @@ body {
   background: transparent;
 }
 
-.crt-frame.is-crisp #msx-canvas {
+.msx-screen-stage.is-crisp #msx-canvas {
   image-rendering: auto;
 }
 
@@ -2230,7 +2230,7 @@ body {
     height: auto;
     min-height: 0;
   }
-  .pane-output:not(.is-fullscreen) .crt-frame {
+  .pane-output:not(.is-fullscreen) .msx-screen-stage {
     flex: none;
     width: 100%;
     aspect-ratio: 4 / 3;
@@ -2303,7 +2303,7 @@ body {
   .pane-output {
     min-height: 150px;
   }
-  .crt-frame {
+  .msx-screen-stage {
     min-height: 100px;
     padding: 4px;
   }
@@ -2335,7 +2335,7 @@ body {
   }
   .output-crisp-btn,
   .output-debug-btn,
-  .output-popout-btn,
+  .output-subwin-btn,
   .output-fs-btn,
   .fs-only-btn {
     padding: 2px 5px;
