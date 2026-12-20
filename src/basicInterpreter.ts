@@ -683,6 +683,8 @@ export class BasicInterpreter {
   private biosVoiceEnvShape = [8, 8, 8];
   private interSlotCallDepth = 0;
   private interSlotReturnStack: Array<{ prevPrimary: number; primary: number; prevSec: number }> = [];
+  private hCmdActive = false;
+  private hCmdReturnedUnhandled = false;
 
   constructor(
     display: MsxDisplay,
@@ -4152,25 +4154,20 @@ export class BasicInterpreter {
     return offset + 1;
   }
 
-  private tryDispatchCartRomCall(trimmed: string): boolean {
-    if (
-      (!this.megaRom && !this.cartRom) ||
-      this.cartRomStmtAddr < 0x4010 ||
-      this.cartRomStmtAddr >= 0xc000
-    ) {
-      return false;
-    }
+  private prepareCallBuffers(
+    trimmed: string
+  ): { procName: string; bufAddr: number; firstArgByte: number; initFlags: number } | null {
     const nameMatch = trimmed.match(/^([A-Za-z_][A-Za-z0-9_$%#!]*)(.*)$/);
-    if (!nameMatch) return false;
+    if (!nameMatch) return null;
     const procName = nameMatch[1].toUpperCase().slice(0, 15);
-    const argTail = nameMatch[2] ?? '';
+    const argTail = (nameMatch[2] ?? '').trimStart();
 
     // Write null-terminated uppercase statement name to MSX BASIC PROCNM (&HFD89..&HFD98)
     this.ram.fill(0, 0xfd89, 0xfd99);
     for (let i = 0; i < procName.length; i++) {
       this.ram[0xfd89 + i] = procName.charCodeAt(i) & 0xff;
     }
-    // Write raw argument tail to MSX BASIC BUF (&HF55E) for STMT handler parsing via CHRGTR/HL
+    // Write raw argument tail to MSX BASIC BUF (&HF55E) for STMT/H.CMD parsing via CHRGTR/FRMEVL/HL
     const bufAddr = 0xf55e;
     const maxArgLen = Math.min(250, argTail.length);
     for (let i = 0; i < maxArgLen; i++) {
@@ -4179,6 +4176,76 @@ export class BasicInterpreter {
     this.ram[bufAddr + maxArgLen] = 0x00;
 
     const firstArgByte = this.ram[bufAddr];
+    const initFlags =
+      (firstArgByte === 0 || firstArgByte === 0x3a ? FLAG_Z : 0) |
+      (firstArgByte >= 0x30 && firstArgByte <= 0x39 ? FLAG_C : 0);
+    return { procName, bufAddr, firstArgByte, initFlags };
+  }
+
+  private readSlotByte(slotId: number, addr: number): number {
+    const target = addr & 0xffff;
+    const primary = slotId & 0x03;
+    const isExpandedReq = (slotId & 0x80) !== 0;
+    const sub = (slotId >> 2) & 0x03;
+    if (isExpandedReq && (this.ram[0xfcc1 + primary] & 0x80) === 0 && sub !== 0) {
+      return 0xff;
+    }
+    if (target < 0x4000) {
+      if (primary === 3) {
+        return this.readMapperSegment(this.mapperRegs[0], target);
+      }
+      if (primary === 0) {
+        return this.readBiosRomByte(target);
+      }
+      if (primary === 1 || slotId === this.ram[0xfaf8]) {
+        return this.readSubRomByte(target);
+      }
+      if (primary === 2 && this.isCartRomAddr(target)) {
+        return this.readCartRomByte(target);
+      }
+      return 0xff;
+    }
+    if (target < 0x8000) {
+      if (primary === 3) {
+        return this.readMapperSegment(this.mapperRegs[1], target - 0x4000);
+      }
+      if (primary === 0) {
+        return this.page1RamBloaded ? this.page1Ram[target - 0x4000] : this.ram[target];
+      }
+      if (primary === 1) {
+        return this.readMusicRomByte(target);
+      }
+      if (primary === 2) {
+        return this.isCartRomAddr(target)
+          ? this.readCartRomByte(target)
+          : this.readDiskRomByte(target);
+      }
+      return 0xff;
+    }
+    if (target < 0xc000) {
+      if (primary === 3) {
+        return this.readMapperSegment(this.mapperRegs[2], target - 0x8000);
+      }
+      if (primary === 2 && this.isCartRomAddr(target)) {
+        return this.readCartRomByte(target);
+      }
+      return 0xff;
+    }
+    return primary === 3 ? this.readMapperSegment(this.mapperRegs[3], target - 0xc000) : 0xff;
+  }
+
+  private tryDispatchCartRomCall(trimmed: string): boolean {
+    if (
+      (!this.megaRom && !this.cartRom) ||
+      this.cartRomStmtAddr < 0x4010 ||
+      this.cartRomStmtAddr >= 0xc000
+    ) {
+      return false;
+    }
+    const prep = this.prepareCallBuffers(trimmed);
+    if (!prep) return false;
+    const { procName, bufAddr, firstArgByte, initFlags } = prep;
+
     const savedSlotReg = this.primarySlotReg;
     this.primarySlotReg = this.cartRomSlotReg;
     const romLabel = this.cartRomName ? `ROM "${this.cartRomName}" STMT` : 'ROM STMT';
@@ -4199,12 +4266,162 @@ export class BasicInterpreter {
       {
         hl: bufAddr,
         a: firstArgByte,
-        f: firstArgByte === 0 ? FLAG_Z : 0,
+        f: initFlags,
       }
     );
     this.primarySlotReg = savedSlotReg;
     // MSX BASIC STMT convention: Carry CLEAR = handled by ROM, Carry SET = unrecognized command
-    return (this.z80.f & FLAG_C) === 0;
+    if ((this.z80.f & FLAG_C) === 0) {
+      this.visualChangedThisStep = true;
+      return true;
+    }
+    return false;
+  }
+
+  private tryDispatchSltatrCall(trimmed: string): boolean {
+    const prep = this.prepareCallBuffers(trimmed);
+    if (!prep) return false;
+    const { procName, bufAddr, firstArgByte, initFlags } = prep;
+
+    for (let primary = 0; primary < 4; primary++) {
+      const isExpanded = (this.ram[0xfcc1 + primary] & 0x80) !== 0;
+      const maxSub = isExpanded ? 3 : 0;
+      for (let sub = 0; sub <= maxSub; sub++) {
+        const slotId = isExpanded ? 0x80 | (sub << 2) | primary : primary;
+        for (let page = 1; page <= 2; page++) {
+          const attr = this.ram[0xfcc9 + primary * 16 + sub * 4 + page];
+          if ((attr & 0x20) === 0) continue;
+
+          const base = page * 0x4000;
+          if (this.readSlotByte(slotId, base) !== 0x41 || this.readSlotByte(slotId, base + 1) !== 0x42) {
+            continue;
+          }
+          const stmtAddr =
+            this.readSlotByte(slotId, base + 4) | (this.readSlotByte(slotId, base + 5) << 8);
+          if (stmtAddr < base + 0x10 || stmtAddr >= base + 0x4000) continue;
+          // Skip mounted cartridge ROM STMT already attempted by tryDispatchCartRomCall
+          if (
+            primary === 2 &&
+            (this.megaRom || this.cartRom) &&
+            stmtAddr === this.cartRomStmtAddr
+          ) {
+            continue;
+          }
+
+          // Re-populate PROCNM/BUF before each candidate in case a prior handler touched them
+          this.prepareCallBuffers(trimmed);
+          const savedPrimary = this.primarySlotReg;
+          const savedSec = this.secondarySlotRegs[primary];
+          const shift = page * 2;
+          const targetSlotReg = (0xf0 & ~(0x03 << shift)) | (primary << shift);
+          this.primarySlotReg = targetSlotReg;
+          if (isExpanded) {
+            this.secondarySlotRegs[primary] = (savedSec & ~(0x03 << shift)) | (sub << shift);
+          }
+
+          this.debugLog.info(
+            'CALL',
+            `SLTATR STMT (Slot ${hex8(slotId)}, ${hex16(stmtAddr)}) へ CALL ${procName} を転送`,
+            {
+              pc: stmtAddr,
+              detail: `PROCNM="${procName}" HL=${hex16(bufAddr)} &HA8=${hex8(targetSlotReg)}`,
+              dedupeKey: `call-sltatr|${slotId}|${stmtAddr}|${procName}`,
+            }
+          );
+
+          this.runZ80Routine(
+            stmtAddr,
+            0,
+            `SLTATR STMT (${procName})`,
+            'stmt',
+            undefined,
+            2,
+            0,
+            undefined,
+            undefined,
+            {
+              hl: bufAddr,
+              a: firstArgByte,
+              f: initFlags,
+            }
+          );
+          this.primarySlotReg = savedPrimary;
+          this.secondarySlotRegs[primary] = savedSec;
+
+          // MSX BASIC STMT convention: Carry CLEAR = handled, Carry SET = unrecognized
+          if ((this.z80.f & FLAG_C) === 0) {
+            this.visualChangedThisStep = true;
+            return true;
+          }
+        }
+      }
+    }
+    return false;
+  }
+
+  private tryDispatchHCmdCall(trimmed: string): boolean {
+    const op = this.ram[0xfe0d];
+    if (op === 0xc9 || op === 0x00) return false;
+    const prep = this.prepareCallBuffers(trimmed);
+    if (!prep) return false;
+    const { procName, bufAddr, firstArgByte, initFlags } = prep;
+
+    this.hCmdActive = true;
+    this.hCmdReturnedUnhandled = false;
+    this.debugLog.info('CALL', `H.CMD (&HFE0D) へ CALL ${procName} を転送`, {
+      pc: 0xfe0d,
+      detail: `PROCNM="${procName}" HL=${hex16(bufAddr)}`,
+      dedupeKey: `call-hcmd|${procName}`,
+    });
+
+    // Authentic MSX BASIC H.CMD stack convention:
+    //   (SP+0) = 0xFFFA (unhandled sentinel -> falls through to SYNERR on real MSX)
+    //   (SP+2) = 0xFFFE (CALL_RETURN_SENTINEL -> NEWSTT; handler pops (SP+0) via POP AF; RET when handled)
+    this.runZ80Routine(
+      0xfe0d,
+      0,
+      `H.CMD (${procName})`,
+      'stmt',
+      undefined,
+      2,
+      0,
+      undefined,
+      undefined,
+      {
+        hl: bufAddr,
+        a: firstArgByte,
+        f: initFlags,
+        pushExtraReturnAddr: 0xfffa,
+      }
+    );
+
+    const handled = !this.hCmdReturnedUnhandled || (this.z80.hl & 0xffff) !== bufAddr;
+    this.hCmdActive = false;
+    this.hCmdReturnedUnhandled = false;
+    if (handled) {
+      this.visualChangedThisStep = true;
+      return true;
+    }
+    return false;
+  }
+
+  private parseCallNumericArgs(afterName: string): number[] {
+    const s = afterName.trim();
+    if (!s) return [];
+    const inner = s.startsWith('(') ? (this.extractParenGroup(s)?.inside ?? s) : s;
+    const out: number[] = [];
+    for (const part of this.splitTopLevelArgs(inner)) {
+      if (part.trim()) {
+        const val = this.evalNum(part);
+        out.push(Number.isFinite(val) ? Math.floor(val) : 0);
+      }
+    }
+    return out;
+  }
+
+  private formatVramAddr(addr: number): string {
+    const a = addr & 0x1ffff;
+    return a > 0xffff ? `&H${a.toString(16).toUpperCase().padStart(5, '0')}` : hex16(a);
   }
 
   private execCall(rest: string): boolean {
@@ -4222,15 +4439,117 @@ export class BasicInterpreter {
       return false;
     }
 
-    // Authentic MSX BASIC behavior: dispatch named CALL statements to mounted cartridge ROM STMT (&H4004) first;
-    // if the ROM returns with Carry SET, fall through to built-in BASIC extension handlers.
-    if (this.tryDispatchCartRomCall(trimmed)) {
+    // Authentic MSX BASIC CALL dispatch order:
+    //   1. Mounted cartridge ROM STMT (&H4004)
+    //   2. SLTATR (&HFCC9..&HFD08) registered RAM/pseudo-ROM STMT handlers (e.g. NKGR-LIB in Page 1 RAM)
+    //   3. H.CMD (&HFE0D) RAM-resident extended CALL hook
+    // If none recognize the command, fall through to built-in JS extension handlers.
+    if (
+      this.tryDispatchCartRomCall(trimmed) ||
+      this.tryDispatchSltatrCall(trimmed) ||
+      this.tryDispatchHCmdCall(trimmed)
+    ) {
       if (this.pendingNewsttRunRam && this.runPendingNewsttRunRam()) {
         return true;
       }
       if (this.pendingNewsttCommand && this.runPendingNewsttCommand()) {
         return true;
       }
+      return false;
+    }
+
+    // NKGR-LIB / MSX2 VRAM block transfer: CALL RM2VM(ramAddr, vramPage, vramAddr, size)
+    if (/^RM2VM(?=$|[\s(])/i.test(upper)) {
+      const args = this.parseCallNumericArgs(trimmed.slice(5));
+      if (args.length >= 4) {
+        const srcRam = args[0] & 0xffff;
+        const vramPage = args[1];
+        const vramAddr = args[2] & 0xffff;
+        const rawSize = args[3];
+        const size = rawSize < 0 ? rawSize & 0xffff : Math.min(0x10000, rawSize);
+        const dstVram = ((vramPage * 0x10000) + vramAddr) & 0x1ffff;
+        if (size > 0) {
+          this.display.writeVramBlock(dstVram, this.ram, srcRam, size, false);
+          this.visualChangedThisStep = true;
+          this.debugLog.info(
+            'VRAM',
+            `CALL RM2VM RAM ${hex16(srcRam)} -> VRAM ${this.formatVramAddr(dstVram)} (${size}B)`,
+            {
+              dedupeKey: `call-rm2vm|${srcRam}|${dstVram}|${size}`,
+            }
+          );
+        }
+      }
+      return false;
+    }
+
+    // NKGR-LIB / MSX2 VRAM-to-VRAM block transfer: CALL VM2VM(srcPage, srcAddr, dstPage, dstAddr, size)
+    if (/^VM2VM(?=$|[\s(])/i.test(upper)) {
+      const args = this.parseCallNumericArgs(trimmed.slice(5));
+      if (args.length >= 5) {
+        const srcPage = args[0];
+        const srcAddr = args[1] & 0xffff;
+        const dstPage = args[2];
+        const dstAddr = args[3] & 0xffff;
+        const rawSize = args[4];
+        const size = rawSize < 0 ? rawSize & 0xffff : Math.min(0x20000, rawSize);
+        const srcVram = ((srcPage * 0x10000) + srcAddr) & 0x1ffff;
+        const dstVram = ((dstPage * 0x10000) + dstAddr) & 0x1ffff;
+        if (size > 0) {
+          this.display.copyVramBlock(srcVram, dstVram, size);
+          this.visualChangedThisStep = true;
+          this.debugLog.info(
+            'VRAM',
+            `CALL VM2VM VRAM ${this.formatVramAddr(srcVram)} -> VRAM ${this.formatVramAddr(dstVram)} (${size}B)`,
+            {
+              dedupeKey: `call-vm2vm|${srcVram}|${dstVram}|${size}`,
+            }
+          );
+        }
+      }
+      return false;
+    }
+
+    // NKGR-LIB / MSX2 VRAM fill: CALL VMFIL(vramPage, vramAddr, value, size)
+    if (/^VMFIL(?=$|[\s(])/i.test(upper)) {
+      const args = this.parseCallNumericArgs(trimmed.slice(5));
+      if (args.length >= 4) {
+        const vramPage = args[0];
+        const vramAddr = args[1] & 0xffff;
+        const value = args[2] & 0xff;
+        const rawSize = args[3];
+        const size = rawSize < 0 ? rawSize & 0xffff : Math.min(0x20000, rawSize);
+        const dstVram = ((vramPage * 0x10000) + vramAddr) & 0x1ffff;
+        if (size > 0) {
+          this.display.fillVram(dstVram, size, value, false);
+          this.visualChangedThisStep = true;
+          this.debugLog.info(
+            'VRAM',
+            `CALL VMFIL VRAM ${this.formatVramAddr(dstVram)}, 値=${hex8(value)} (${size}B)`,
+            {
+              dedupeKey: `call-vmfil|${dstVram}|${value}|${size}`,
+            }
+          );
+        }
+      }
+      return false;
+    }
+
+    // NKGR-LIB / BASIC extension frame wait: CALL WAIT(frames) / CALL WAIT frames (1 tick = 1/60s)
+    if (/^WAIT(?=$|[\s(0-9&+-])/i.test(upper)) {
+      const args = this.parseCallNumericArgs(trimmed.slice(4));
+      const ticks = args.length > 0 ? Math.max(0, Math.min(65535, args[0])) : 1;
+      if (ticks > 0) {
+        this.pauseRemainingFrames = ticks;
+      }
+      return false;
+    }
+
+    // NKGR-LIB BGM driver control: CALL BGMPL(...) (acknowledge without warning)
+    if (/^BGMPL(?=$|[\s(])/i.test(upper)) {
+      this.debugLog.info('CALL', `拡張 CALL 実行: CALL ${trimmed}`, {
+        dedupeKey: `call-ext|${upper}`,
+      });
       return false;
     }
 
@@ -4400,8 +4719,8 @@ export class BasicInterpreter {
     this.ram[0xf37d] = 0xc3;
     this.ram[0xf37e] = 0x05;
     this.ram[0xf37f] = 0x00;
-    // Initialize EXPTBL (&HFCC1..&HFCC4), SLTTBL (&HFCC5..&HFCC8), and EXBRSA (&HFAF8)
-    this.ram.fill(0x00, 0xfcc1, 0xfcc9);
+    // Initialize EXPTBL (&HFCC1..&HFCC4), SLTTBL (&HFCC5..&HFCC8), SLTATR (&HFCC9..&HFD08), and EXBRSA (&HFAF8)
+    this.ram.fill(0x00, 0xfcc1, 0xfd09);
     this.ram[0xfaf8] = 0x01; // EXBRSA: MSX2 Sub-ROM slot ID
     this.opllControlReg = 0x01; // Enable MSX-MUSIC / FM-PAC I/O (&H7C/&H7D)
     // Initialize OLDKEY (&HFBDA..&HFBE4) and NEWKEY (&HFBE5..&HFBEF) to 0xFF (all keys released)
@@ -4413,6 +4732,8 @@ export class BasicInterpreter {
     this.ram[0xf3fb] = 0xfb;
     // Initialize MSX BIOS hook table (&HFD9A..&HFFCA, including H.KEYI &HFD9A and H.TIMI &HFD9F) to RET (0xC9)
     this.ram.fill(0xc9, 0xfd9a, 0xffcb);
+    this.hCmdActive = false;
+    this.hCmdReturnedUnhandled = false;
     this.initPsgWorkArea();
   }
 
@@ -5238,6 +5559,7 @@ export class BasicInterpreter {
         : '';
     this.flushVramWriteSummary();
     this.interSlotReturnStack = [];
+    this.hCmdActive = false;
     this.waitingForBlockingKey = false;
     // Ensure Page 3/2 map back to Slot 3 RAM and Page 1/0 map back to Slot 0 Main/BASIC ROM when control returns to BASIC
     this.primarySlotReg = 0xf0;
@@ -5306,7 +5628,14 @@ export class BasicInterpreter {
     usrOrdinal = 0,
     strArgLoc?: UsrStringArgLoc,
     origArgStr?: string,
-    regOverrides?: { a?: number; f?: number; hl?: number; de?: number; bc?: number }
+    regOverrides?: {
+      a?: number;
+      f?: number;
+      hl?: number;
+      de?: number;
+      bc?: number;
+      pushExtraReturnAddr?: number;
+    }
   ): BasicVal {
     this.interSlotReturnStack = [];
     this.syncSystemWorkAreaToRam();
@@ -5349,6 +5678,9 @@ export class BasicInterpreter {
 
     const budget = this.getZ80FrameStepBudget();
     this.z80.beginSubroutine(start16, initialSp);
+    if (regOverrides?.pushExtraReturnAddr !== undefined) {
+      this.z80.push16(regOverrides.pushExtraReturnAddr & 0xffff);
+    }
     this.z80RasterSliceStartStep = this.z80.stepCount;
     this.z80RasterSliceBudget = budget;
     this.z80RasterSliceActive = true;
@@ -7259,6 +7591,11 @@ export class BasicInterpreter {
     if (slot === 0) {
       // MSX BASIC ROM (Slot 0, &H4000..&H7FFF) common entry points
       switch (a16) {
+        case 0x4055: // SYNERR (BASIC ROM syntax error)
+          if (this.hCmdActive) {
+            this.hCmdReturnedUnhandled = true;
+          }
+          return 'return_to_host';
         case 0x406f: // MAIN / ERROR / BASIC warm start
         case 0x409b: // READY / return to BASIC prompt
           return 'return_to_host';
@@ -7306,12 +7643,29 @@ export class BasicInterpreter {
           this.execChrgtr(cpu);
           return 'handled';
         }
+        case 0x475a: // GETADR: convert DAC to 16-bit unsigned integer in DE (preserves HL)
+        case 0x517a: // FRCINT: force DAC to 16-bit integer in DAC+2 (&HF7F8) / DE
+        case 0x5432: { // FRMQNT+3 / FRCINT: convert DAC to 16-bit integer in DE (preserves HL)
+          const val = (this.ram[0xf7f8] | (this.ram[0xf7f9] << 8)) & 0xffff;
+          cpu.de = val;
+          this.ram[0xf663] = 2;
+          return 'handled';
+        }
         case 0x4c64: { // FRMEVL: evaluate expression at HL -> VALTYP (&HF663), DAC+2 (&HF7F8)
           this.execBasicRomFrmevl(cpu);
           return 'handled';
         }
         case 0x521c: { // GETBYT: evaluate 8-bit integer expression at HL -> A = E = byte
           const val = this.parseBasicRomNumberAt(cpu) & 0xff;
+          this.ram[0xf663] = 2;
+          this.ram[0xf7f8] = val;
+          this.ram[0xf7f9] = 0;
+          cpu.a = val;
+          cpu.e = val;
+          return 'handled';
+        }
+        case 0x521f: { // CONINT: convert DAC to 8-bit integer in A and E (preserves HL)
+          const val = this.ram[0xf7f8] & 0xff;
           cpu.a = val;
           cpu.e = val;
           return 'handled';
@@ -7324,7 +7678,8 @@ export class BasicInterpreter {
           this.ram[0xf7f9] = (val >> 8) & 0xff;
           return 'handled';
         }
-        case 0x558c: { // SYNCHR (BASIC ROM): compare (HL) with A, then advance via CHRGTR
+        case 0x558c: // SYNCHR (BASIC ROM): compare (HL) with A, then advance via CHRGTR
+        case 0x5597: { // SYNCHR alternate entry
           const expected = cpu.a & 0xff;
           const cur = cpu.read8(cpu.hl);
           if (cur === expected) {
@@ -7530,48 +7885,190 @@ export class BasicInterpreter {
     return 'return_to_host';
   }
 
-  private execBasicRomFrmevl(cpu: Z80Cpu): void {
+  private evalBasicRomExprAt(cpu: Z80Cpu): {
+    val: BasicVal;
+    literalStrStart?: number;
+    literalStrLen?: number;
+  } {
     let hl = cpu.hl & 0xffff;
     let ch = cpu.read8(hl);
     for (let i = 0; i < 64 && ch === 0x20; i++) {
       hl = (hl + 1) & 0xffff;
       ch = cpu.read8(hl);
     }
-    cpu.hl = hl;
-    if (ch === 0x22) {
-      // String literal "..." -> build 3-byte descriptor at TEMPST (&HF67A)
-      const strStart = (hl + 1) & 0xffff;
-      let scan = strStart;
-      let len = 0;
-      while (len < 255) {
-        const b = cpu.read8(scan);
-        if (b === 0x22 || b === 0x00) break;
-        len++;
-        scan = (scan + 1) & 0xffff;
-      }
-      if (cpu.read8(scan) === 0x22) {
-        scan = (scan + 1) & 0xffff;
-      }
-      let nextCh = cpu.read8(scan);
+
+    const advanceHlToNext = (endAddr: number) => {
+      let cur = endAddr & 0xffff;
+      let nextCh = cpu.read8(cur);
       for (let i = 0; i < 64 && nextCh === 0x20; i++) {
-        scan = (scan + 1) & 0xffff;
-        nextCh = cpu.read8(scan);
+        cur = (cur + 1) & 0xffff;
+        nextCh = cpu.read8(cur);
       }
-      this.ram[0xf67a] = len & 0xff;
-      this.ram[0xf67b] = strStart & 0xff;
-      this.ram[0xf67c] = (strStart >> 8) & 0xff;
-      this.ram[0xf663] = 3; // VALTYP = string
-      this.ram[0xf7f8] = 0x7a;
-      this.ram[0xf7f9] = 0xf6;
-      cpu.hl = scan;
-      cpu.de = 0xf67a;
+      cpu.hl = cur;
       cpu.a = nextCh;
       cpu.f &= ~(FLAG_Z | FLAG_C);
       if (nextCh === 0x00 || nextCh === 0x3a) cpu.f |= FLAG_Z;
       if (nextCh >= 0x30 && nextCh <= 0x39) cpu.f |= FLAG_C;
+    };
+
+    // Fast path for standalone tokenized integer literals (from tokenized BASIC RAM lines)
+    let fastVal: number | null = null;
+    let fastEnd = hl;
+    if (ch === 0x0b || ch === 0x0c || ch === 0x0d || ch === 0x0e || ch === 0x1c) {
+      fastVal = cpu.read8((hl + 1) & 0xffff) | (cpu.read8((hl + 2) & 0xffff) << 8);
+      fastEnd = (hl + 3) & 0xffff;
+    } else if (ch === 0x0f) {
+      fastVal = cpu.read8((hl + 1) & 0xffff);
+      fastEnd = (hl + 2) & 0xffff;
+    } else if (ch >= 0x11 && ch <= 0x1a) {
+      fastVal = ch - 0x11;
+      fastEnd = (hl + 1) & 0xffff;
+    }
+    if (fastVal !== null) {
+      let peek = fastEnd;
+      let peekCh = cpu.read8(peek);
+      for (let i = 0; i < 64 && peekCh === 0x20; i++) {
+        peek = (peek + 1) & 0xffff;
+        peekCh = cpu.read8(peek);
+      }
+      // Only take the fast path when followed immediately by an argument/statement delimiter
+      if (peekCh === 0x00 || peekCh === 0x2c || peekCh === 0x29 || peekCh === 0x3a) {
+        advanceHlToNext(peek);
+        return { val: fastVal };
+      }
+    }
+
+    // General path: scan expression bytes up to top-level delimiter (',', ')', ':', or NUL),
+    // respecting nested parentheses (for FN calls, arrays, VPEEK, arithmetic) and string quotes.
+    const bytes: number[] = [];
+    let scan = hl;
+    let parenDepth = 0;
+    let inQuote = false;
+    let hasTokens = false;
+    let quoteCount = 0;
+    for (let i = 0; i < 240; i++) {
+      const b = cpu.read8(scan);
+      if (b === 0x00) break;
+      if (inQuote) {
+        if (b === 0x22) {
+          inQuote = false;
+          quoteCount++;
+        }
+        bytes.push(b);
+        scan = (scan + 1) & 0xffff;
+        continue;
+      }
+      if (b === 0x22) {
+        inQuote = true;
+        quoteCount++;
+        bytes.push(b);
+        scan = (scan + 1) & 0xffff;
+        continue;
+      }
+      if (b === 0x28) {
+        parenDepth++;
+        bytes.push(b);
+        scan = (scan + 1) & 0xffff;
+        continue;
+      }
+      if (b === 0x29) {
+        if (parenDepth === 0) break;
+        parenDepth--;
+        bytes.push(b);
+        scan = (scan + 1) & 0xffff;
+        continue;
+      }
+      if (parenDepth === 0 && (b === 0x2c || b === 0x3a)) {
+        break;
+      }
+      if (b >= 0x80 || b < 0x20) {
+        hasTokens = true;
+      }
+      bytes.push(b);
+      scan = (scan + 1) & 0xffff;
+    }
+
+    advanceHlToNext(scan);
+
+    if (bytes.length === 0) {
+      return { val: 0 };
+    }
+
+    // Trim trailing spaces from captured expression slice
+    let trimmedLen = bytes.length;
+    while (trimmedLen > 0 && bytes[trimmedLen - 1] === 0x20) {
+      trimmedLen--;
+    }
+    if (trimmedLen === 0) {
+      return { val: 0 };
+    }
+
+    // Plain string literal "..." -> zero-copy descriptor pointing directly into RAM buffer
+    if (
+      !hasTokens &&
+      quoteCount === 2 &&
+      bytes[0] === 0x22 &&
+      bytes[trimmedLen - 1] === 0x22
+    ) {
+      let str = '';
+      for (let i = 1; i < trimmedLen - 1; i++) {
+        str += String.fromCharCode(bytes[i]);
+      }
+      return {
+        val: str,
+        literalStrStart: (hl + 1) & 0xffff,
+        literalStrLen: Math.min(255, trimmedLen - 2),
+      };
+    }
+
+    let exprStr: string;
+    if (hasTokens) {
+      exprStr = detokenizeMsxBasicLine(new Uint8Array(bytes.slice(0, trimmedLen))).trim();
+    } else {
+      let s = '';
+      for (let i = 0; i < trimmedLen; i++) {
+        s += String.fromCharCode(bytes[i]);
+      }
+      exprStr = s.trim();
+    }
+    if (!exprStr) {
+      return { val: 0 };
+    }
+    try {
+      const evaluated = this.evalExpr(exprStr);
+      return { val: evaluated };
+    } catch {
+      return { val: 0 };
+    }
+  }
+
+  private execBasicRomFrmevl(cpu: Z80Cpu): void {
+    const res = this.evalBasicRomExprAt(cpu);
+    if (typeof res.val === 'string') {
+      let strPtr: number;
+      let len: number;
+      if (res.literalStrStart !== undefined && res.literalStrLen !== undefined) {
+        strPtr = res.literalStrStart;
+        len = res.literalStrLen;
+      } else {
+        // Materialize evaluated string expression into dedicated Z80 string buffer (&HF200..&HF2FF)
+        strPtr = 0xf200;
+        len = Math.min(255, res.val.length);
+        for (let i = 0; i < len; i++) {
+          const code = res.val.charCodeAt(i);
+          this.ram[strPtr + i] = code <= 0xff ? code : toMsxCharCode(res.val[i]);
+        }
+      }
+      this.ram[0xf67a] = len & 0xff;
+      this.ram[0xf67b] = strPtr & 0xff;
+      this.ram[0xf67c] = (strPtr >> 8) & 0xff;
+      this.ram[0xf663] = 3; // VALTYP = string
+      this.ram[0xf7f8] = 0x7a;
+      this.ram[0xf7f9] = 0xf6;
+      cpu.de = 0xf67a;
       return;
     }
-    const val = this.parseBasicRomNumberAt(cpu) & 0xffff;
+    const val = Number.isFinite(res.val) ? Math.trunc(res.val) & 0xffff : 0;
     this.ram[0xf663] = 2; // VALTYP = integer
     this.ram[0xf7f8] = val & 0xff;
     this.ram[0xf7f9] = (val >> 8) & 0xff;
@@ -7579,65 +8076,12 @@ export class BasicInterpreter {
   }
 
   private parseBasicRomNumberAt(cpu: Z80Cpu): number {
-    let hl = cpu.hl & 0xffff;
-    let ch = cpu.read8(hl);
-    for (let i = 0; i < 64 && ch === 0x20; i++) {
-      hl = (hl + 1) & 0xffff;
-      ch = cpu.read8(hl);
+    const res = this.evalBasicRomExprAt(cpu);
+    if (typeof res.val === 'number') {
+      return Number.isFinite(res.val) ? Math.trunc(res.val) & 0xffff : 0;
     }
-    let val = 0;
-    if (ch === 0x0b || ch === 0x0c || ch === 0x0d || ch === 0x0e || ch === 0x1c) {
-      val = cpu.read8((hl + 1) & 0xffff) | (cpu.read8((hl + 2) & 0xffff) << 8);
-      hl = (hl + 3) & 0xffff;
-    } else if (ch === 0x0f) {
-      val = cpu.read8((hl + 1) & 0xffff);
-      hl = (hl + 2) & 0xffff;
-    } else if (ch >= 0x11 && ch <= 0x1a) {
-      val = ch - 0x11;
-      hl = (hl + 1) & 0xffff;
-    } else if (ch === 0x26) {
-      const pfx = cpu.read8((hl + 1) & 0xffff);
-      if (pfx === 0x48 || pfx === 0x68) {
-        hl = (hl + 2) & 0xffff;
-        ch = cpu.read8(hl);
-        while (
-          (ch >= 0x30 && ch <= 0x39) ||
-          (ch >= 0x41 && ch <= 0x46) ||
-          (ch >= 0x61 && ch <= 0x66)
-        ) {
-          const digit =
-            ch <= 0x39 ? ch - 0x30 : ch <= 0x46 ? ch - 0x41 + 10 : ch - 0x61 + 10;
-          val = ((val << 4) | digit) & 0xffff;
-          hl = (hl + 1) & 0xffff;
-          ch = cpu.read8(hl);
-        }
-      } else if (pfx === 0x4f || pfx === 0x6f) {
-        hl = (hl + 2) & 0xffff;
-        ch = cpu.read8(hl);
-        while (ch >= 0x30 && ch <= 0x37) {
-          val = ((val << 3) | (ch - 0x30)) & 0xffff;
-          hl = (hl + 1) & 0xffff;
-          ch = cpu.read8(hl);
-        }
-      }
-    } else if (ch >= 0x30 && ch <= 0x39) {
-      while (ch >= 0x30 && ch <= 0x39) {
-        val = (val * 10 + (ch - 0x30)) & 0xffff;
-        hl = (hl + 1) & 0xffff;
-        ch = cpu.read8(hl);
-      }
-    }
-    let nextCh = cpu.read8(hl);
-    for (let i = 0; i < 64 && nextCh === 0x20; i++) {
-      hl = (hl + 1) & 0xffff;
-      nextCh = cpu.read8(hl);
-    }
-    cpu.hl = hl;
-    cpu.a = nextCh;
-    cpu.f &= ~(FLAG_Z | FLAG_C);
-    if (nextCh === 0x00 || nextCh === 0x3a) cpu.f |= FLAG_Z;
-    if (nextCh >= 0x30 && nextCh <= 0x39) cpu.f |= FLAG_C;
-    return val;
+    const n = Number(res.val);
+    return Number.isFinite(n) ? Math.trunc(n) & 0xffff : 0;
   }
 
   private handleSystemCall(
@@ -7648,6 +8092,11 @@ export class BasicInterpreter {
     // MSX-DOS .COM warm boot at &H0000 terminates cleanly back to host
     if (this.comProgramRunning && a16 === 0x0000) {
       this.comProgramRunning = false;
+      return 'return_to_host';
+    }
+    // H.CMD (&HFE0D) unhandled return sentinel: handler executed plain RET without popping SYNERR return addr
+    if (a16 === 0xfffa && this.hCmdActive) {
+      this.hCmdReturnedUnhandled = true;
       return 'return_to_host';
     }
     // Return trampoline for CALSLT/CALLF into Page 0/1/2 RAM: restore previous slot configuration
@@ -8046,8 +8495,8 @@ export class BasicInterpreter {
         });
         return true;
       }
-      case 0x004a: { // RDVRM: HL = VRAM addr -> A = data
-        const addr = this.display.screenMode < 5 ? cpu.hl & 0x3fff : cpu.hl & 0xffff;
+      case 0x004a: { // RDVRM: HL = 16-bit VRAM addr (MSX2 sets R#14 from H bits 7..6 in all screen modes) -> A = data
+        const addr = cpu.hl & 0xffff;
         this.display.setVdpReadAddr(addr, true);
         cpu.a = this.display.readVdpData();
         cpu.iff1 = true;
@@ -8055,9 +8504,9 @@ export class BasicInterpreter {
         cpu.extraBiosSteps += 12;
         return true;
       }
-      case 0x004d: // WRTVRM: HL = VRAM addr, A = data
-      case 0x07cd: { // MSX1 Main ROM internal entry for WRTVRM (&H004D -> JP &H07CD)
-        const addr = this.display.screenMode < 5 ? cpu.hl & 0x3fff : cpu.hl & 0xffff;
+      case 0x004d: // WRTVRM: HL = 16-bit VRAM addr, A = data
+      case 0x07cd: { // MSX Main ROM internal entry for WRTVRM (&H004D -> JP &H07CD)
+        const addr = cpu.hl & 0xffff;
         if (this.biosWrtvrmCount === 0) {
           this.biosWrtvrmStart = addr;
         }
@@ -8069,34 +8518,32 @@ export class BasicInterpreter {
         cpu.extraBiosSteps += 12;
         return true;
       }
-      case 0x0050: { // SETRD: HL = VRAM addr
+      case 0x0050: { // SETRD: HL = 16-bit VRAM addr (sets R#14 = H >> 6)
         this.flushVramWriteSummary();
-        const addr = this.display.screenMode < 5 ? cpu.hl & 0x3fff : cpu.hl & 0xffff;
+        const addr = cpu.hl & 0xffff;
         this.display.setVdpReadAddr(addr, true);
         cpu.iff1 = true;
         cpu.iff2 = true;
         return true;
       }
-      case 0x0053: { // SETWRT: HL = VRAM addr
+      case 0x0053: { // SETWRT: HL = 16-bit VRAM addr (sets R#14 = H >> 6)
         this.flushVramWriteSummary();
-        const addr = this.display.screenMode < 5 ? cpu.hl & 0x3fff : cpu.hl & 0xffff;
+        const addr = cpu.hl & 0xffff;
         this.display.setVdpWriteAddr(addr, true);
         cpu.iff1 = true;
         cpu.iff2 = true;
         return true;
       }
-      case 0x0056: // FILVRM: HL = VRAM start, BC = len, A = value
+      case 0x0056: // FILVRM: HL = 16-bit VRAM start (or ACPAGE+HL in SCREEN >= 5), BC = len, A = value
       case 0x016b: { // BIGFIL: HL = VRAM start (with ACPAGE A16 bank bit), BC = len, A = value
         this.flushVramWriteSummary();
         const isBigFil = a16 === 0x016b;
-        const use16Kb = !isBigFil && this.display.screenMode < 5;
-        const fillAddr = isBigFil
-          ? this.getActiveVramBankBit() | (cpu.hl & 0xffff)
-          : use16Kb
-            ? cpu.hl & 0x3fff
+        const fillAddr =
+          isBigFil || this.display.screenMode >= 5
+            ? this.getActiveVramBankBit() | (cpu.hl & 0xffff)
             : cpu.hl & 0xffff;
         const fillLen = (cpu.bc & 0xffff) || 0x10000;
-        this.display.fillVram(fillAddr, fillLen, cpu.a, use16Kb);
+        this.display.fillVram(fillAddr, fillLen, cpu.a, false);
         cpu.bc = 0;
         cpu.iff1 = true;
         cpu.iff2 = true;
@@ -8140,22 +8587,21 @@ export class BasicInterpreter {
         cpu.extraBiosSteps += 12;
         return true;
       }
-      case 0x0059: { // LDIRMV: HL = VRAM src, DE = RAM dst, BC = len
+      case 0x0059: { // LDIRMV: HL = 16-bit VRAM src (MSX2 SETRD sets R#14 = H >> 6), DE = RAM dst, BC = len
         this.flushVramWriteSummary();
         const len = (cpu.bc & 0xffff) || 0x10000;
-        const use16Kb = this.display.screenMode < 5;
-        const srcVram = use16Kb ? cpu.hl & 0x3fff : cpu.hl & 0xffff;
+        const srcVram = cpu.hl & 0xffff;
         const dstRam = cpu.de & 0xffff;
         const p2IsRam = ((this.primarySlotReg >> 4) & 0x03) === 3;
         const defaultHighRam = p2IsRam && this.mapperRegs[2] === 1 && this.mapperRegs[3] === 0;
         if (!defaultHighRam || dstRam < 0x8000 || ((dstRam + len) & 0xffff) < dstRam) {
           const tmp = new Uint8Array(len);
-          this.display.readVramBlock(srcVram, tmp, 0, len, use16Kb);
+          this.display.readVramBlock(srcVram, tmp, 0, len, false);
           for (let i = 0; i < len; i++) {
             cpu.write8((dstRam + i) & 0xffff, tmp[i]);
           }
         } else {
-          this.display.readVramBlock(srcVram, this.ram, dstRam, len, use16Kb);
+          this.display.readVramBlock(srcVram, this.ram, dstRam, len, false);
         }
         // Authentic MSX BIOS LDIRMV preserves HL (VRAM start) and advances DE (RAM dest) by len
         cpu.de = (dstRam + len) & 0xffff;
@@ -8174,12 +8620,11 @@ export class BasicInterpreter {
         );
         return true;
       }
-      case 0x005c: { // LDIRVM: HL = RAM src, DE = VRAM dst, BC = len
+      case 0x005c: { // LDIRVM: HL = RAM src, DE = 16-bit VRAM dst (MSX2 SETWRT sets R#14 = D >> 6), BC = len
         this.flushVramWriteSummary();
         const len = (cpu.bc & 0xffff) || 0x10000;
         const srcRam = cpu.hl & 0xffff;
-        const use16Kb = this.display.screenMode < 5;
-        const dstVram = use16Kb ? cpu.de & 0x3fff : cpu.de & 0xffff;
+        const dstVram = cpu.de & 0xffff;
         const p2IsRam = ((this.primarySlotReg >> 4) & 0x03) === 3;
         const defaultHighRam = p2IsRam && this.mapperRegs[2] === 1 && this.mapperRegs[3] === 0;
         if (!defaultHighRam || srcRam < 0x8000 || ((srcRam + len) & 0xffff) < srcRam) {
@@ -8187,9 +8632,9 @@ export class BasicInterpreter {
           for (let i = 0; i < len; i++) {
             tmp[i] = cpu.read8((srcRam + i) & 0xffff);
           }
-          this.display.writeVramBlock(dstVram, tmp, 0, len, use16Kb);
+          this.display.writeVramBlock(dstVram, tmp, 0, len, false);
         } else {
-          this.display.writeVramBlock(dstVram, this.ram, srcRam, len, use16Kb);
+          this.display.writeVramBlock(dstVram, this.ram, srcRam, len, false);
         }
         // Authentic MSX BIOS LDIRVM advances HL (RAM src) by len and preserves DE (VRAM dest)
         cpu.hl = (srcRam + len) & 0xffff;

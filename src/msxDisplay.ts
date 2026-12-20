@@ -3774,7 +3774,7 @@ export class MsxDisplay {
 
   public fillVram(addr: number, count: number, val: number, use16KbMask = false): void {
     const mask = use16KbMask ? 0x3fff : this.getVramAddressMask();
-    const len = Math.max(0, Math.min(0x10000, Math.floor(count)));
+    const len = Math.max(0, Math.min(0x20000, Math.floor(count)));
     const v = Math.floor(val) & 0xff;
     const raw = Math.floor(addr);
     let a = (raw < 0 ? raw & 0xffff : raw) & mask;
@@ -3830,6 +3830,28 @@ export class MsxDisplay {
     }
     this.vdpReadAhead = this.vram[va];
     this.vdpAddr = va;
+  }
+
+  public copyVramBlock(srcAddr: number, dstAddr: number, count: number): void {
+    const mask = this.getVramAddressMask();
+    const len = Math.max(0, Math.min(0x20000, Math.floor(count)));
+    if (len === 0) return;
+    const rawSrc = Math.floor(srcAddr);
+    const rawDst = Math.floor(dstAddr);
+    let sa = (rawSrc < 0 ? rawSrc & 0xffff : rawSrc) & mask;
+    let da = (rawDst < 0 ? rawDst & 0xffff : rawDst) & mask;
+    const tmp = new Uint8Array(len);
+    for (let i = 0; i < len; i++) {
+      tmp[i] = this.vram[sa];
+      sa = (sa + 1) & mask;
+    }
+    this.vdpLatch = false;
+    this.vdpRegs[14] = (da >> 14) & 0x07;
+    for (let i = 0; i < len; i++) {
+      this.vpoke(da, tmp[i]);
+      da = (da + 1) & mask;
+    }
+    this.vdpAddr = da;
   }
 
   private msxCodeToChar(code: number): string {
