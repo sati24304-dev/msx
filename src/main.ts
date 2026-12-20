@@ -1871,31 +1871,23 @@ class RetroBasicDojoApp {
         }
         const diskBin = selectMainBinFile(diskFiles);
         if (diskBin) {
-          if (diskBin.isRom && diskBin.isMegaRom) {
-            const sizeKb = Math.round(diskBin.bytes.length / 1024);
-            this.debugLogger.warn(
-              'DISK',
-              `MegaROM "${diskBin.name}" (${sizeKb}KB) はバンク切替マッパーが必要なため現在未対応です`,
-              { detail: `INIT=${formatHex16(diskBin.execAddr)} / ${diskBin.bytes.length}B` }
-            );
-            this.showToast(
-              `「${diskBin.name}」(${sizeKb}KB) はバンク切替 MegaROM のため現在未対応です（8KB〜48KB の標準ROMに対応）`,
-              'warn'
-            );
-            return;
-          }
           const stub = this.buildBinLaunchStub(diskBin.name, diskBin.isRom);
+          const romMeta = diskBin.isMegaRom
+            ? `MegaROM ${diskBin.megaRomMapperLabel ?? 'ASCII8'} / ${Math.round(diskBin.bytes.length / 1024)}KB / INIT ${formatHex16(diskBin.execAddr)}`
+            : `${formatHex16(diskBin.startAddr)}〜${formatHex16(diskBin.endAddr)} / INIT ${formatHex16(diskBin.execAddr)}`;
           this.debugLogger.info(
             'DISK',
             diskBin.isRom
-              ? `エディタ空のため仮想ディスクから "${diskBin.name}" を ROM 起動 (${formatHex16(diskBin.startAddr)}〜${formatHex16(diskBin.endAddr)} / INIT ${formatHex16(diskBin.execAddr)})`
+              ? `エディタ空のため仮想ディスクから "${diskBin.name}" を ROM 起動 (${romMeta})`
               : `エディタ空のため仮想ディスクから "${diskBin.name}" を BLOAD 起動`,
             { detail: `仮想ディスク ${diskFiles.length}件` }
           );
           this.loadBasicCodeIntoEditor(diskBin.name, stub, true);
           this.showToast(
             diskBin.isRom
-              ? `仮想ディスクから「${diskBin.name}」を ROM 起動しました！`
+              ? diskBin.isMegaRom
+                ? `仮想ディスクから「${diskBin.name}」を MegaROM (${diskBin.megaRomMapperLabel ?? 'ASCII8'}) 起動しました！`
+                : `仮想ディスクから「${diskBin.name}」を ROM 起動しました！`
               : `仮想ディスクから「${diskBin.name}」を BLOAD 起動しました！`,
             'success'
           );
@@ -5358,39 +5350,37 @@ class RetroBasicDojoApp {
           `仮想ディスクに「${mainBin.name}」を登録し、プログラムを起動しました！`,
           'success'
         );
-      } else if (mainBin.isRom && mainBin.isMegaRom) {
-        const sizeKb = Math.round(mainBin.bytes.length / 1024);
-        this.debugLogger.warn(
-          'DISK',
-          `MegaROM "${mainBin.name}" (${sizeKb}KB) はバンク切替マッパーが必要なため現在未対応です`,
-          { detail: `${mainBin.bytes.length}B / INIT=${formatHex16(mainBin.execAddr)} / ヘッダ=MegaROM` }
-        );
-        this.showToast(
-          `「${mainBin.name}」(${sizeKb}KB) はバンク切替 MegaROM のため現在未対応です（8KB〜48KB の標準カートリッジROMに対応）`,
-          'warn'
-        );
       } else {
         const gfxMode = detectMsxScreenModeFromFilename(mainBin.name);
         const stub = this.buildBinLaunchStub(mainBin.name, Boolean(mainBin.isRom), Boolean(mainBin.isCom));
         const launchDesc =
           gfxMode !== null
             ? `SCREEN ${gfxMode}`
+            : mainBin.isRom && mainBin.isMegaRom
+              ? `MegaROM Slot 2 (${mainBin.megaRomMapperLabel ?? 'ASCII8'}) ${Math.round(mainBin.bytes.length / 1024)}KB / INIT ${formatHex16(mainBin.execAddr)}`
+              : mainBin.isRom
+                ? `ROM Slot 2 ${formatHex16(mainBin.startAddr)}〜${formatHex16(mainBin.endAddr)} / INIT ${formatHex16(mainBin.execAddr)}`
+                : mainBin.isCom
+                  ? `MSX-DOS .COM TPA &H0100 (${mainBin.payloadLength}B)`
+                  : `BLOAD ${formatHex16(mainBin.startAddr)} / EXEC ${formatHex16(mainBin.execAddr)}`;
+        const headerLabel =
+          mainBin.isRom && mainBin.isMegaRom
+            ? `MegaROM (${mainBin.megaRomMapperLabel ?? 'ASCII8'})`
             : mainBin.isRom
-              ? `ROM Slot 2 ${formatHex16(mainBin.startAddr)}〜${formatHex16(mainBin.endAddr)} / INIT ${formatHex16(mainBin.execAddr)}`
+              ? `MSX ROM (${(mainBin.romKind ?? 'rom').toUpperCase()})`
               : mainBin.isCom
-                ? `MSX-DOS .COM TPA &H0100 (${mainBin.payloadLength}B)`
-                : `BLOAD ${formatHex16(mainBin.startAddr)} / EXEC ${formatHex16(mainBin.execAddr)}`;
-        const headerLabel = mainBin.isRom
-          ? `MSX ROM (${(mainBin.romKind ?? 'rom').toUpperCase()})`
-          : mainBin.isCom
-            ? 'MSX-DOS COM'
-            : mainBin.hasMsxHeader
-              ? 'MSX BIN'
-              : 'RAW';
+                ? 'MSX-DOS COM'
+                : mainBin.hasMsxHeader
+                  ? 'MSX BIN'
+                  : 'RAW';
+        const mapperReason =
+          mainBin.isRom && mainBin.isMegaRom && mainBin.megaRomDetectionReason
+            ? ` / ${mainBin.megaRomDetectionReason}`
+            : '';
         this.debugLogger.info(
           'DISK',
-          `${mainBin.isRom ? 'ROM自動起動' : mainBin.isCom ? 'MSX-DOS .COM自動起動' : 'バイナリ自動起動'}: "${mainBin.name}" (${launchDesc})`,
-          { detail: `${mainBin.bytes.length}B / ヘッダ=${headerLabel}` }
+          `${mainBin.isRom && mainBin.isMegaRom ? 'MegaROM自動起動' : mainBin.isRom ? 'ROM自動起動' : mainBin.isCom ? 'MSX-DOS .COM自動起動' : 'バイナリ自動起動'}: "${mainBin.name}" (${launchDesc})`,
+          { detail: `${mainBin.bytes.length}B / ヘッダ=${headerLabel}${mapperReason}` }
         );
         this.loadBasicCodeIntoEditor(mainBin.name, stub, true);
         const sourceLabel =
@@ -5399,13 +5389,16 @@ class RetroBasicDojoApp {
               ? `${archiveKind}「${archiveName}」内の「${nestedDskName}」`
               : `${archiveKind}「${archiveName}」`
             : null;
+        const romLaunchKind = mainBin.isMegaRom
+          ? `MegaROM (${mainBin.megaRomMapperLabel ?? 'ASCII8'})`
+          : 'ROM';
         this.showToast(
           gfxMode !== null
             ? `「${mainBin.name}」を仮想ディスクに登録し、SCREEN ${gfxMode} で表示しました！`
             : mainBin.isRom
               ? sourceLabel
-                ? `${sourceLabel}の ${addedEntries.length}件を仮想ディスクに登録し、「${mainBin.name}」を ROM 起動しました！`
-                : `「${mainBin.name}」を仮想ディスクに登録し、ROM 自動起動しました！`
+                ? `${sourceLabel}の ${addedEntries.length}件を仮想ディスクに登録し、「${mainBin.name}」を ${romLaunchKind} 起動しました！`
+                : `「${mainBin.name}」を仮想ディスクに登録し、${romLaunchKind} 自動起動しました！`
               : mainBin.isCom
                 ? sourceLabel
                   ? `${sourceLabel}の ${addedEntries.length}件を仮想ディスクに登録し、「${mainBin.name}」を MSX-DOS 起動しました！`
@@ -5430,13 +5423,15 @@ class RetroBasicDojoApp {
     this.audio.playRenumChime();
     if (addedEntries.length === 1) {
       const entry = addedEntries[0];
-      const detail = entry.isRom
-        ? `${entry.name} (${formatHex16(entry.startAddr)}〜${formatHex16(entry.endAddr)} / INIT:${formatHex16(entry.execAddr)})`
-        : entry.isCom
-          ? `${entry.name} (MSX-DOS &H0100 / ${entry.bytes.length}B)`
-          : entry.hasMsxHeader
-            ? `${entry.name} (${formatHex16(entry.startAddr)}〜${formatHex16(entry.endAddr)})`
-            : `${entry.name} (${entry.bytes.length}B)`;
+      const detail = entry.isRom && entry.isMegaRom
+        ? `${entry.name} (MegaROM ${entry.megaRomMapperLabel ?? 'ASCII8'} / ${Math.round(entry.bytes.length / 1024)}KB / INIT:${formatHex16(entry.execAddr)})`
+        : entry.isRom
+          ? `${entry.name} (${formatHex16(entry.startAddr)}〜${formatHex16(entry.endAddr)} / INIT:${formatHex16(entry.execAddr)})`
+          : entry.isCom
+            ? `${entry.name} (MSX-DOS &H0100 / ${entry.bytes.length}B)`
+            : entry.hasMsxHeader
+              ? `${entry.name} (${formatHex16(entry.startAddr)}〜${formatHex16(entry.endAddr)})`
+              : `${entry.name} (${entry.bytes.length}B)`;
       this.showToast(`仮想ディスクに「${detail}」を登録しました`, 'success');
     } else {
       const sourceLabel =
@@ -5543,7 +5538,7 @@ class RetroBasicDojoApp {
       if (f.fileKind === 'bas') {
         metaEl.textContent = `MSX BASIC (${f.bytes.length}B)${f.relativePath && f.relativePath !== f.name ? ` · ${f.relativePath}` : ''}`;
       } else if (f.isRom && f.isMegaRom) {
-        metaEl.textContent = `MegaROM (${Math.round(f.bytes.length / 1024)}KB · 未対応) · INIT:${formatHex16(f.execAddr)}`;
+        metaEl.textContent = `MegaROM (${Math.round(f.bytes.length / 1024)}KB · ${f.megaRomMapperLabel ?? 'ASCII8'}) · INIT:${formatHex16(f.execAddr)}`;
       } else if (f.isRom) {
         metaEl.textContent = `MSX ROM (${Math.round(f.bytes.length / 1024)}KB) · ${formatHex16(f.startAddr)}〜${formatHex16(f.endAddr)} / INIT:${formatHex16(f.execAddr)}`;
       } else if (f.hasMsxHeader) {
@@ -5588,27 +5583,16 @@ class RetroBasicDojoApp {
         runBinBtn.addEventListener('click', () => {
           this.audio.unlock();
           this.closeBinDiskModal();
-          if (f.isRom && f.isMegaRom) {
-            const sizeKb = Math.round(f.bytes.length / 1024);
-            this.debugLogger.warn(
-              'DISK',
-              `MegaROM "${f.name}" (${sizeKb}KB) はバンク切替マッパーが必要なため現在未対応です`,
-              { detail: `${f.bytes.length}B / INIT=${formatHex16(f.execAddr)}` }
-            );
-            this.showToast(
-              `「${f.name}」(${sizeKb}KB) はバンク切替 MegaROM のため現在未対応です`,
-              'warn'
-            );
-            return;
-          }
           const stub = this.buildBinLaunchStub(f.name, f.isRom);
           this.loadBasicCodeIntoEditor(f.name, stub, true);
           this.showToast(
             gfxMode !== null
               ? `「${f.name}」を SCREEN ${gfxMode} で表示しました！`
-              : f.isRom
-                ? `「${f.name}」を ROM 起動しました！`
-                : `「${f.name}」を BLOAD 起動しました！`,
+              : f.isRom && f.isMegaRom
+                ? `「${f.name}」を MegaROM (${f.megaRomMapperLabel ?? 'ASCII8'}) 起動しました！`
+                : f.isRom
+                  ? `「${f.name}」を ROM 起動しました！`
+                  : `「${f.name}」を BLOAD 起動しました！`,
             'success'
           );
         });

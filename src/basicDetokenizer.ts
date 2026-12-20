@@ -458,11 +458,126 @@ function detectTokenizedFileUsesShiftJis(bytes: Uint8Array): boolean {
   return sample.length > 0 && isLikelyShiftJisBytes(new Uint8Array(sample));
 }
 
+export interface DetokenizeOptions {
+  /**
+   * Optional map from RAM/ROM line header address (nextPtr field) to BASIC line number,
+   * used to resolve 0x0D runtime line-pointer tokens back into line numbers.
+   */
+  linePtrMap?: ReadonlyMap<number, number>;
+}
+
+/**
+ * Copies a single tokenized MSX-BASIC line body (from the first token byte up to and
+ * including its true 0x00 line terminator) into `dest` starting at `destOffset`.
+ *
+ * Unlike a naive `b === 0x00` scan, this skips embedded 0x00 payload bytes inside
+ * multi-byte MSX-BASIC tokens (0x0B octal, 0x0C hex, 0x0D line pointer, 0x0E line
+ * number, 0x0F 1-byte int, 0x1C 2-byte int, 0x1D 4-byte float, 0x1F 8-byte double,
+ * and 0xFF 2-byte extended function tokens) outside strings, REM/', and DATA.
+ */
+export function copyTokenizedBasicLineBody(
+  readByte: (addr: number) => number,
+  startAddr: number,
+  maxAddr: number,
+  dest: Uint8Array,
+  destOffset: number,
+  maxDestLen: number
+): { bytesWritten: number; nextAddr: number; terminated: boolean } {
+  let addr = startAddr;
+  let outPos = destOffset;
+  let inString = false;
+  let inRem = false;
+  let inData = false;
+  let terminated = false;
+
+  const copyPayload = (count: number): void => {
+    for (let i = 0; i < count && addr < maxAddr && outPos < maxDestLen; i++) {
+      dest[outPos++] = readByte(addr++) & 0xff;
+    }
+  };
+
+  while (addr < maxAddr && outPos < maxDestLen) {
+    const b = readByte(addr++) & 0xff;
+    dest[outPos++] = b;
+    if (b === 0x00) {
+      terminated = true;
+      break;
+    }
+
+    if (inRem) {
+      continue;
+    }
+    if (inString) {
+      if (b === 0x22) {
+        inString = false;
+      }
+      continue;
+    }
+    if (inData) {
+      if (b === 0x3a) {
+        inData = false;
+      } else if (b === 0x22) {
+        inString = true;
+      }
+      continue;
+    }
+
+    if (b === 0x22) {
+      inString = true;
+      continue;
+    }
+    // MSX shorthand: ':' (0x3A) followed by REM (0x8F) + "'" (0xE6) => "'" comment
+    if (
+      b === 0x3a &&
+      addr + 1 < maxAddr &&
+      (readByte(addr) & 0xff) === 0x8f &&
+      (readByte(addr + 1) & 0xff) === 0xe6
+    ) {
+      copyPayload(2);
+      inRem = true;
+      continue;
+    }
+    if (b === 0x8f || b === 0xe6) {
+      if (b === 0x8f && addr < maxAddr && (readByte(addr) & 0xff) === 0xe6) {
+        copyPayload(1);
+      }
+      inRem = true;
+      continue;
+    }
+    if (b === 0x84) {
+      inData = true;
+      continue;
+    }
+    if (b === 0x0b || b === 0x0c || b === 0x0d || b === 0x0e || b === 0x1c) {
+      copyPayload(2);
+      continue;
+    }
+    if (b === 0x0f || b === 0xff) {
+      copyPayload(1);
+      continue;
+    }
+    if (b === 0x1d) {
+      copyPayload(4);
+      continue;
+    }
+    if (b === 0x1f) {
+      copyPayload(8);
+      continue;
+    }
+  }
+
+  return {
+    bytesWritten: outPos - destOffset,
+    nextAddr: addr,
+    terminated,
+  };
+}
+
 /**
  * Detokenizes an MSX-BASIC tokenized binary buffer (starting with 0xFF)
  * into plain MSX-BASIC source text.
  */
-export function detokenizeMsxBasic(bytes: Uint8Array): string {
+export function detokenizeMsxBasic(bytes: Uint8Array, options?: DetokenizeOptions): string {
   if (bytes.byteLength < 5 || bytes[0] !== 0xff) {
     return '';
   }
@@ -577,7 +692,16 @@ export function detokenizeMsxBasic(bytes: Uint8Array): string {
         out += `&H${val.toString(16).toUpperCase()}`;
         continue;
       }
-      if ((b === 0x0d || b === 0x0e) && pos + 2 <= bytes.byteLength) {
+      if (b === 0x0d && pos + 2 <= bytes.byteLength) {
+        flushLiteral();
+        const ptr = bytes[pos] | (bytes[pos + 1] << 8);
+        pos += 2;
+        const resolved =
+          options?.linePtrMap?.get(ptr) ?? options?.linePtrMap?.get((ptr + 1) & 0xffff);
+        out += String(resolved !== undefined ? resolved : ptr);
+        continue;
+      }
+      if (b === 0x0e && pos + 2 <= bytes.byteLength) {
         flushLiteral();
         const val = bytes[pos] | (bytes[pos + 1] << 8);
         pos += 2;
@@ -664,3 +788,33 @@ export function detokenizeMsxBasic(bytes: Uint8Array): string {
 
   return lines.join('\n');
 }
+
+/**
+ * Detokenizes a single null-terminated tokenized MSX-BASIC line (without the 0xFF
+ * header, next-line pointer, or line number), such as a crunched command in KBUF (&HF41F).
+ */
+export function detokenizeMsxBasicLine(bytes: Uint8Array): string {
+  if (bytes.length === 0) return '';
+  const wrapped = new Uint8Array(5 + bytes.length + 3);
+  wrapped[0] = 0xff;
+  wrapped[1] = 0x01;
+  wrapped[2] = 0x80;
+  wrapped[3] = 0x0a;
+  wrapped[4] = 0x00;
+  const { bytesWritten, terminated } = copyTokenizedBasicLineBody(
+    (idx) => bytes[idx],
+    0,
+    bytes.length,
+    wrapped,
+    5,
+    5 + bytes.length
+  );
+  if (bytesWritten === 0 || (bytesWritten === 1 && terminated)) {
+    return '';
+  }
+  const endPos = terminated ? 5 + bytesWritten : 5 + bytesWritten + 1;
+  // Trailing 0x00 (end of line, if not already written) + 0x00 0x00 (end of program) already zeroed
+  const detok = detokenizeMsxBasic(wrapped.subarray(0, endPos + 2));
+  return detok.replace(/^10\s?/, '').trim();
+}
+

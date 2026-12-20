@@ -4,6 +4,7 @@ import {
   isLikelyShiftJisBytes,
   isTokenizedBasic,
 } from './basicDetokenizer';
+import { detectMegaRomMapper, MegaRomMapperType } from './megaRom';
 
 export type VirtualFileKind = 'bin' | 'bas' | 'text' | 'data';
 
@@ -23,6 +24,12 @@ export interface VirtualBinFile {
   romKind?: VirtualRomKind;
   /** True when the ROM requires a MegaROM bank mapper (>64KB or 64KB mapper ROM) */
   isMegaRom?: boolean;
+  /** Auto-detected MegaROM mapper type when isMegaRom is true */
+  megaRomMapper?: MegaRomMapperType;
+  /** Human-readable label for the detected MegaROM mapper (e.g. "ASCII8", "Konami SCC") */
+  megaRomMapperLabel?: string;
+  /** Diagnostic summary of how the MegaROM mapper was detected */
+  megaRomDetectionReason?: string;
   /** File offset where the "AB" cartridge signature was found (0x0000 or 0x4000), or -1 */
   romHeaderOffset?: number;
   startAddr: number;
@@ -239,6 +246,7 @@ export function parseBinFile(
         romHeaderOffset >= 0
           ? bytes[romHeaderOffset + 2] | (bytes[romHeaderOffset + 3] << 8)
           : 0x4000;
+      const detected = detectMegaRomMapper(bytes);
       return {
         name,
         relativePath,
@@ -248,10 +256,13 @@ export function parseBinFile(
         isRom: true,
         romKind: 'megarom',
         isMegaRom: true,
+        megaRomMapper: detected.mapper,
+        megaRomMapperLabel: detected.label,
+        megaRomDetectionReason: detected.reason,
         romHeaderOffset,
         startAddr: 0x4000,
         endAddr: 0xbfff,
-        execAddr: initAddr || 0x4000,
+        execAddr: initAddr || (romHeaderOffset === 0x4000 ? 0x8000 : 0x4000),
         payloadOffset: 0,
         payloadLength: bytes.length,
       };
@@ -282,6 +293,7 @@ export function parseBinFile(
         const initAddr = bytes[2] | (bytes[3] << 8);
         if (bytes.length === 0x10000 && initAddr >= 0x4000) {
           // 64KB ROM with "AB" only at offset 0 and INIT >= 0x4000 is typically a 64KB MegaROM
+          const detected = detectMegaRomMapper(bytes);
           return {
             name,
             relativePath,
@@ -291,6 +303,9 @@ export function parseBinFile(
             isRom: true,
             romKind: 'megarom',
             isMegaRom: true,
+            megaRomMapper: detected.mapper,
+            megaRomMapperLabel: detected.label,
+            megaRomDetectionReason: detected.reason,
             romHeaderOffset: 0,
             startAddr: 0x4000,
             endAddr: 0xbfff,
@@ -577,10 +592,14 @@ export function selectMainBinFile(
     if (stemMatch) return stemMatch;
   }
 
-  // Prefer standard MSX cartridge ROMs (.ROM/.MX1/.MX2 with "AB" header)
+  // Prefer MSX cartridge ROMs (.ROM/.MX1/.MX2, standard ROMs and MegaROMs)
   const standardRoms = bins.filter((f) => f.isRom && !f.isMegaRom);
   if (standardRoms.length > 0) {
     return standardRoms[0];
+  }
+  const megaRoms = bins.filter((f) => f.isRom && f.isMegaRom);
+  if (megaRoms.length > 0) {
+    return megaRoms[0];
   }
 
   // Prefer MSX-DOS .COM executables

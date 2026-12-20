@@ -466,3 +466,327 @@ export function extractDskImage(buffer: ArrayBuffer | Uint8Array): ExtractedDskE
 
   return entries;
 }
+
+export interface SectorFat12Entry {
+  /** Relative path inside the disk image (e.g. "GLD-TITL" or "SUB/DATA.BIN"). */
+  path: string;
+  /** Basename of the file in 8.3 uppercase format (e.g. "GLD-TITL"). */
+  name: string;
+  startCluster: number;
+  fileSize: number;
+}
+
+export interface SectorFat12Volume {
+  geom: Fat12Geometry;
+  fatBytes: Uint8Array;
+  dataStartSector: number;
+  entries: SectorFat12Entry[];
+  readFileBytes(entry: SectorFat12Entry): Uint8Array;
+}
+
+/**
+ * Parses FAT12 geometry from sector 0 (BPB) and sector 1 (FAT1 header),
+ * without requiring the entire disk image in a contiguous buffer.
+ */
+function parseSectorGeometry(sector0: Uint8Array, sector1?: Uint8Array): Fat12Geometry | null {
+  if (sector0.byteLength >= 512) {
+    const bytesPerSector = readU16(sector0, 11);
+    const sectorsPerCluster = sector0[13];
+    const reservedSectors = readU16(sector0, 14);
+    const numFats = sector0[16];
+    const rootEntries = readU16(sector0, 17);
+    const totalSectors16 = readU16(sector0, 19);
+    const mediaDescriptor = sector0[21];
+    const sectorsPerFat = readU16(sector0, 22);
+    const totalSectors32 = readU32(sector0, 32);
+
+    if (
+      bytesPerSector === 512 &&
+      VALID_CLUSTER_SIZES.has(sectorsPerCluster) &&
+      reservedSectors >= 1 &&
+      reservedSectors <= 64 &&
+      numFats >= 1 &&
+      numFats <= 2 &&
+      rootEntries >= 16 &&
+      rootEntries <= 1024 &&
+      rootEntries % 16 === 0 &&
+      sectorsPerFat >= 1 &&
+      sectorsPerFat <= 16 &&
+      mediaDescriptor >= 0xf0
+    ) {
+      const totalSectors =
+        totalSectors16 > 0 ? totalSectors16 : totalSectors32 > 0 ? totalSectors32 : 1440;
+      const rootDirSectors = Math.ceil((rootEntries * 32) / bytesPerSector);
+      const dataStartSector = reservedSectors + numFats * sectorsPerFat + rootDirSectors;
+      if (dataStartSector < totalSectors) {
+        return {
+          bytesPerSector,
+          sectorsPerCluster,
+          reservedSectors,
+          numFats,
+          rootEntries,
+          sectorsPerFat,
+          totalSectors,
+          mediaDescriptor,
+        };
+      }
+    }
+  }
+
+  if (
+    sector1 &&
+    sector1.byteLength >= 3 &&
+    sector1[0] >= 0xf0 &&
+    sector1[1] === 0xff &&
+    sector1[2] === 0xff
+  ) {
+    switch (sector1[0]) {
+      case 0xf9:
+        return {
+          bytesPerSector: 512,
+          sectorsPerCluster: 2,
+          reservedSectors: 1,
+          numFats: 2,
+          rootEntries: 112,
+          sectorsPerFat: 3,
+          totalSectors: 1440,
+          mediaDescriptor: 0xf9,
+        };
+      case 0xf8:
+      case 0xfd:
+        return {
+          bytesPerSector: 512,
+          sectorsPerCluster: 2,
+          reservedSectors: 1,
+          numFats: 2,
+          rootEntries: 112,
+          sectorsPerFat: 2,
+          totalSectors: 720,
+          mediaDescriptor: sector1[0],
+        };
+      case 0xfc:
+        return {
+          bytesPerSector: 512,
+          sectorsPerCluster: 1,
+          reservedSectors: 1,
+          numFats: 2,
+          rootEntries: 64,
+          sectorsPerFat: 2,
+          totalSectors: 360,
+          mediaDescriptor: 0xfc,
+        };
+      case 0xff:
+        return {
+          bytesPerSector: 512,
+          sectorsPerCluster: 2,
+          reservedSectors: 1,
+          numFats: 2,
+          rootEntries: 112,
+          sectorsPerFat: 1,
+          totalSectors: 640,
+          mediaDescriptor: 0xff,
+        };
+      case 0xfe:
+        return {
+          bytesPerSector: 512,
+          sectorsPerCluster: 1,
+          reservedSectors: 1,
+          numFats: 2,
+          rootEntries: 64,
+          sectorsPerFat: 1,
+          totalSectors: 320,
+          mediaDescriptor: 0xfe,
+        };
+      case 0xf0:
+        return {
+          bytesPerSector: 512,
+          sectorsPerCluster: 1,
+          reservedSectors: 1,
+          numFats: 2,
+          rootEntries: 224,
+          sectorsPerFat: 9,
+          totalSectors: 2880,
+          mediaDescriptor: 0xf0,
+        };
+      default:
+        break;
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Mounts a FAT12 volume via a sector-read callback (e.g., Z80 H.PHYD / PHYDIO).
+ * Reads only the boot sector, FAT, and directory sectors upfront; individual files
+ * are read lazily on demand via `volume.readFileBytes(entry)`.
+ */
+export function mountSectorFat12Volume(
+  readSector: (sector: number, mediaDescriptor: number) => Uint8Array | null
+): SectorFat12Volume | null {
+  const sector0 = readSector(0, 0xf9) ?? readSector(0, 0xf8);
+  if (!sector0 || sector0.byteLength < 512) return null;
+
+  const mediaHint = sector0[21] >= 0xf0 ? sector0[21] : 0xf9;
+  const sector1 = readSector(1, mediaHint) ?? (mediaHint !== 0xf8 ? readSector(1, 0xf8) : null);
+  const geom = parseSectorGeometry(sector0, sector1 ?? undefined);
+  if (!geom) return null;
+
+  const fatBytes = new Uint8Array(geom.sectorsPerFat * geom.bytesPerSector);
+  for (let i = 0; i < geom.sectorsPerFat; i++) {
+    const secIdx = geom.reservedSectors + i;
+    const sec = secIdx === 1 && sector1 ? sector1 : readSector(secIdx, geom.mediaDescriptor);
+    if (!sec || sec.byteLength < geom.bytesPerSector) return null;
+    fatBytes.set(sec.subarray(0, geom.bytesPerSector), i * geom.bytesPerSector);
+  }
+
+  // Require standard FAT12 signature [mediaByte>=0xF0, 0xFF, 0xFF]
+  if (fatBytes[0] < 0xf0 || fatBytes[1] !== 0xff || fatBytes[2] !== 0xff) {
+    return null;
+  }
+
+  const rootDirStartSector = geom.reservedSectors + geom.numFats * geom.sectorsPerFat;
+  const rootDirSectors = Math.ceil((geom.rootEntries * 32) / geom.bytesPerSector);
+  const dataStartSector = rootDirStartSector + rootDirSectors;
+
+  const rootDirBytes = new Uint8Array(rootDirSectors * geom.bytesPerSector);
+  for (let i = 0; i < rootDirSectors; i++) {
+    const sec = readSector(rootDirStartSector + i, geom.mediaDescriptor);
+    if (!sec || sec.byteLength < geom.bytesPerSector) return null;
+    rootDirBytes.set(sec.subarray(0, geom.bytesPerSector), i * geom.bytesPerSector);
+  }
+
+  const readClusterChainSectors = (startCluster: number, maxBytes?: number): Uint8Array => {
+    if (startCluster < 2) return new Uint8Array(0);
+    const maxClusters = Math.max(
+      1,
+      Math.floor((geom.totalSectors - dataStartSector) / geom.sectorsPerCluster) + 2
+    );
+    const chunks: Uint8Array[] = [];
+    const visited = new Set<number>();
+    let cluster = startCluster;
+    let totalRead = 0;
+
+    while (cluster >= 2 && cluster < 0x0ff7 && !visited.has(cluster) && visited.size < maxClusters) {
+      visited.add(cluster);
+      const firstSector = dataStartSector + (cluster - 2) * geom.sectorsPerCluster;
+      for (let s = 0; s < geom.sectorsPerCluster; s++) {
+        const sec = readSector(firstSector + s, geom.mediaDescriptor);
+        if (!sec || sec.byteLength < geom.bytesPerSector) {
+          cluster = 0x0fff;
+          break;
+        }
+        const take =
+          maxBytes !== undefined
+            ? Math.min(geom.bytesPerSector, Math.max(0, maxBytes - totalRead))
+            : geom.bytesPerSector;
+        if (take > 0) {
+          chunks.push(sec.slice(0, take));
+          totalRead += take;
+        }
+        if (maxBytes !== undefined && totalRead >= maxBytes) {
+          cluster = 0x0fff;
+          break;
+        }
+      }
+      if (cluster >= 0x0ff7) break;
+      cluster = readFat12Entry(fatBytes, 0, cluster);
+    }
+
+    const out = new Uint8Array(totalRead);
+    let pos = 0;
+    for (const chunk of chunks) {
+      out.set(chunk, pos);
+      pos += chunk.byteLength;
+    }
+    return out;
+  };
+
+  const entries: SectorFat12Entry[] = [];
+  const visitedDirs = new Set<number>();
+
+  const parseDir = (dirBytes: Uint8Array, dirPrefix: string, depth: number): void => {
+    const entryCount = Math.floor(dirBytes.byteLength / 32);
+    for (let i = 0; i < entryCount; i++) {
+      const off = i * 32;
+      const firstByte = dirBytes[off];
+      if (firstByte === 0x00) break;
+      if (firstByte === 0xe5) continue;
+
+      const attr = dirBytes[off + 11];
+      if ((attr & 0x0f) === 0x0f) continue;
+      if ((attr & 0x08) !== 0) continue;
+
+      const base = decodeFat83Part(dirBytes.subarray(off, off + 8));
+      const ext = decodeFat83Part(dirBytes.subarray(off + 8, off + 11));
+      if (!base) continue;
+
+      const name = ext ? `${base}.${ext}` : base;
+      if (name === '.' || name === '..') continue;
+
+      const startCluster = readU16(dirBytes, off + 26);
+      const fileSize = readU32(dirBytes, off + 28);
+      const fullPath = dirPrefix ? `${dirPrefix}/${name}` : name;
+
+      if ((attr & 0x10) !== 0) {
+        if (depth < 8 && startCluster >= 2 && !visitedDirs.has(startCluster)) {
+          visitedDirs.add(startCluster);
+          const subDirBytes = readClusterChainSectors(startCluster);
+          parseDir(subDirBytes, fullPath, depth + 1);
+        }
+        continue;
+      }
+
+      entries.push({
+        path: fullPath,
+        name,
+        startCluster,
+        fileSize: Math.min(fileSize, geom.totalSectors * geom.bytesPerSector),
+      });
+    }
+  };
+
+  parseDir(rootDirBytes, '', 0);
+
+  return {
+    geom,
+    fatBytes,
+    dataStartSector,
+    entries,
+    readFileBytes(entry: SectorFat12Entry): Uint8Array {
+      if (entry.fileSize === 0) return new Uint8Array(0);
+      return readClusterChainSectors(entry.startCluster, entry.fileSize);
+    },
+  };
+}
+
+/**
+ * Scans a MegaROM binary on 8KB bank boundaries for an embedded uncompressed
+ * MSX FAT12 disk image (common in dsk2rom / ROM-disk cartridges such as 8KB kernel + 720KB DSK).
+ * Returns the byte offset of the embedded disk image, or -1 if none is found.
+ */
+export function findEmbeddedDskOffset(romBytes: Uint8Array): number {
+  const minDiskSize = 16384;
+  for (let offset = 0x2000; offset + minDiskSize <= romBytes.byteLength; offset += 0x2000) {
+    const slice = romBytes.subarray(offset);
+    if (isDskBuffer(slice)) {
+      return offset;
+    }
+    // Also detect padded MSX-DOS 1 images (no BPB) by matching dual FAT1 + FAT2 headers
+    const fat1Media = slice[512];
+    if (fat1Media >= 0xf8 && slice[513] === 0xff && slice[514] === 0xff) {
+      const spf = fat1Media === 0xf9 ? 3 : fat1Media === 0xf8 || fat1Media === 0xfd || fat1Media === 0xfc ? 2 : 1;
+      const fat2Off = (1 + spf) * 512;
+      if (
+        fat2Off + 3 <= slice.byteLength &&
+        slice[fat2Off] === fat1Media &&
+        slice[fat2Off + 1] === 0xff &&
+        slice[fat2Off + 2] === 0xff
+      ) {
+        return offset;
+      }
+    }
+  }
+  return -1;
+}
+

@@ -1,6 +1,11 @@
 import type { RetroAudio } from './audio';
 import { autoFixBasicProgram } from './basicAutoFix';
-import { isTokenizedBasic } from './basicDetokenizer';
+import {
+  copyTokenizedBasicLineBody,
+  detokenizeMsxBasic,
+  detokenizeMsxBasicLine,
+  isTokenizedBasic,
+} from './basicDetokenizer';
 import { fillBuiltinFontRom, type LogicalOp, type MsxDisplay, toMsxCharCode } from './msxDisplay';
 import { joinWrappedBasicLines } from './renum';
 import type { AutoFixEntry, RunStatus } from './types';
@@ -23,6 +28,14 @@ import {
   uint8ToBase64,
   type InterpreterStateSnapshot,
 } from './stateSave';
+import { detectMegaRomMapper, MegaRomMapper } from './megaRom';
+import {
+  extractDskImage,
+  findEmbeddedDskOffset,
+  mountSectorFat12Volume,
+  type SectorFat12Entry,
+  type SectorFat12Volume,
+} from './dskReader';
 
 const MSX_BIOS_NAMES: Record<number, string> = {
   0x0000: 'CHKRAM',
@@ -452,9 +465,32 @@ export class BasicInterpreter {
   private page1RamBloaded = false;
   // Mounted MSX Cartridge ROM in Primary Slot 2 (Pages 0..2, &H0000..&HBFFF)
   private cartRom: Uint8Array | null = null;
+  private megaRom: MegaRomMapper | null = null;
+  /** Files mounted from a MegaROM embedded FAT12 ROM-disk (direct scan or H.PHYD) */
+  private romDiskFiles = new Map<string, VirtualBinFile>();
+  private romDiskVolume: SectorFat12Volume | null = null;
+  private romDiskMountAttempted = false;
+  private z80InStepSlice = false;
+  private inHookFileDispatch = false;
   private cartRomStartAddr = 0x4000;
   private cartRomEndAddr = 0x7fff;
   private cartRomName: string | null = null;
+  private cartRomStmtAddr = 0;
+  private cartRomDevAddr = 0;
+  private cartRomSlotReg = 0xf0;
+  private pendingNewsttCommand: string | null = null;
+  private pendingNewsttRunRam: { startLine: number | null } | null = null;
+  private isDirectNewsttProgram = false;
+  private pendingRomPostBoot: {
+    romLabel: string;
+    headerBase: number;
+    statementAddr: number;
+    deviceAddr: number;
+    textAddr: number;
+    romSlotReg: number;
+    initReturned: boolean;
+    pendingHooks: Array<{ name: string; addr: number }>;
+  } | null = null;
   private comProgramRunning = false;
   // MSX2 256KB Memory Mapper (ports &HFC..&HFF): default segments [3, 2, 1, 0] map to page0Ram, page1Ram, ram[8000..BFFF], ram[C000..FFFF]
   private mapperRegs = new Uint8Array([3, 2, 1, 0]);
@@ -824,8 +860,274 @@ export class BasicInterpreter {
       }
     }
 
+    return this.getRomDiskFile(rawName, fallbackExts);
+  }
+
+  private clearRomDiskMount(): void {
+    this.romDiskFiles.clear();
+    this.romDiskVolume = null;
+    this.romDiskMountAttempted = false;
+  }
+
+  /**
+   * Reads a single 512-byte logical sector from an active Disk-ROM / MegaROM
+   * via its installed H.PHYD (&HFFA7) hook (MSX PHYDIO convention: CF=0 read,
+   * A=0 drive A:, B=1 sector, C=mediaDesc, DE=sector, HL=buffer in Page 3 RAM).
+   * Preserves all Z80 registers, slot/mapper banks, and scratch RAM contents.
+   */
+  private readRomDiskSectorViaPhydio(sector: number, mediaDesc: number): Uint8Array | null {
+    if (this.z80InStepSlice) return null;
+    const op = this.ram[0xffa7];
+    if (op === 0xc9 || op === 0x00) return null;
+
+    const scratchAddr = 0xd000;
+    const savedPrimarySlot = this.primarySlotReg;
+    const savedInterSlot = this.interSlotReturnStack.slice();
+    const savedMegaBanks = this.megaRom ? this.megaRom.getBanks() : null;
+    const savedMegaScc = this.megaRom ? this.megaRom.isSccEnabled() : false;
+
+    const savedZ80 = {
+      a: this.z80.a,
+      f: this.z80.f,
+      b: this.z80.b,
+      c: this.z80.c,
+      d: this.z80.d,
+      e: this.z80.e,
+      h: this.z80.h,
+      l: this.z80.l,
+      ix: this.z80.ix,
+      iy: this.z80.iy,
+      sp: this.z80.sp,
+      pc: this.z80.pc,
+      iff1: this.z80.iff1,
+      iff2: this.z80.iff2,
+      halted: this.z80.halted,
+    };
+
+    const scratchBackup = new Uint8Array(512);
+    for (let i = 0; i < 512; i++) {
+      scratchBackup[i] = this.readZ80Memory(scratchAddr + i);
+    }
+
+    const stkTop = this.ram[0xf674] | (this.ram[0xf675] << 8);
+    const sp = stkTop >= 0xd400 && stkTop <= 0xf180 ? stkTop : 0xf100;
+
+    try {
+      this.primarySlotReg = 0xf0;
+      this.interSlotReturnStack = [];
+      this.z80.a = 0; // Drive 0 (A:)
+      this.z80.b = 1; // 1 sector
+      this.z80.c = mediaDesc & 0xff;
+      this.z80.de = sector & 0xffff;
+      this.z80.hl = scratchAddr;
+      this.z80.f = 0; // Carry=0 (read)
+
+      this.z80.beginSubroutine(0xffa7, sp);
+      this.z80InStepSlice = true;
+      const slice = this.z80.stepSlice(300_000);
+      this.z80InStepSlice = false;
+
+      if (slice.status !== 'returned' || (this.z80.f & FLAG_C) !== 0) {
+        return null;
+      }
+
+      const out = new Uint8Array(512);
+      for (let i = 0; i < 512; i++) {
+        out[i] = this.readZ80Memory(scratchAddr + i);
+      }
+      return out;
+    } catch {
+      return null;
+    } finally {
+      this.z80InStepSlice = false;
+      for (let i = 0; i < 512; i++) {
+        this.writeZ80Memory(scratchAddr + i, scratchBackup[i]);
+      }
+      this.primarySlotReg = savedPrimarySlot;
+      this.interSlotReturnStack = savedInterSlot;
+      if (this.megaRom && savedMegaBanks) {
+        this.megaRom.setBanks(savedMegaBanks, savedMegaScc);
+      }
+      this.z80.a = savedZ80.a;
+      this.z80.f = savedZ80.f;
+      this.z80.b = savedZ80.b;
+      this.z80.c = savedZ80.c;
+      this.z80.d = savedZ80.d;
+      this.z80.e = savedZ80.e;
+      this.z80.h = savedZ80.h;
+      this.z80.l = savedZ80.l;
+      this.z80.ix = savedZ80.ix;
+      this.z80.iy = savedZ80.iy;
+      this.z80.sp = savedZ80.sp;
+      this.z80.pc = savedZ80.pc;
+      this.z80.iff1 = savedZ80.iff1;
+      this.z80.iff2 = savedZ80.iff2;
+      this.z80.halted = savedZ80.halted;
+    }
+  }
+
+  /**
+   * Attempts to mount an embedded FAT12 ROM-disk from the currently loaded MegaROM.
+   * Strategy 1: fast direct scan of MegaROM bytes on 8KB boundaries (zero Z80 side-effects).
+   * Strategy 2: mount via Z80 H.PHYD (&HFFA7) sector reads (supports compressed / custom-banked ROM-disks).
+   */
+  private ensureRomDiskMounted(): void {
+    if (this.romDiskMountAttempted) return;
+    const hasPhyd = this.ram[0xffa7] !== 0xc9 && this.ram[0xffa7] !== 0x00;
+    if (!this.megaRom && !hasPhyd) return;
+
+    this.romDiskMountAttempted = true;
+
+    // Strategy 1: direct scan for uncompressed embedded FAT12 image in MegaROM bytes
+    if (this.megaRom) {
+      const dskOffset = findEmbeddedDskOffset(this.megaRom.romBytes);
+      if (dskOffset >= 0) {
+        try {
+          const extracted = extractDskImage(this.megaRom.romBytes.subarray(dskOffset));
+          if (extracted.length > 0) {
+            for (const entry of extracted) {
+              const parsed = parseBinFile(entry.name, entry.bytes, entry.path);
+              this.romDiskFiles.set(parsed.name, parsed);
+            }
+            const sampleNames = extracted
+              .slice(0, 6)
+              .map((e) => e.name)
+              .join(', ');
+            this.debugLog.info(
+              'DISK',
+              `MegaROM 内蔵ディスクをマウント: ${extracted.length}件 (FAT12 @ ${hex16(dskOffset)} / 直接解析)`,
+              {
+                detail: `${sampleNames}${extracted.length > 6 ? `, ... (計${extracted.length}件)` : ''}`,
+              }
+            );
+            return;
+          }
+        } catch {
+          // Fall through to H.PHYD sector-based mount
+        }
+      }
+    }
+
+    // Strategy 2: mount via Z80 H.PHYD (&HFFA7) sector reads (handles compressed / custom ROM-disks)
+    if (hasPhyd && !this.z80InStepSlice) {
+      const volume = mountSectorFat12Volume((sec, media) =>
+        this.readRomDiskSectorViaPhydio(sec, media)
+      );
+      if (volume && volume.entries.length > 0) {
+        this.romDiskVolume = volume;
+        const sampleNames = volume.entries
+          .slice(0, 6)
+          .map((e) => e.name)
+          .join(', ');
+        this.debugLog.info(
+          'DISK',
+          `MegaROM 内蔵ディスクをマウント: ${volume.entries.length}件 (FAT12 / H.PHYD &HFFA7 経由)`,
+          {
+            detail: `${sampleNames}${volume.entries.length > 6 ? `, ... (計${volume.entries.length}件)` : ''}`,
+          }
+        );
+      }
+    }
+  }
+
+  private getRomDiskFile(rawName: string, fallbackExts: string[] = []): VirtualBinFile | undefined {
+    this.ensureRomDiskMounted();
+    if (this.romDiskFiles.size === 0 && !this.romDiskVolume) return undefined;
+
+    const key = normalizeBinFilename(rawName);
+    if (!key) return undefined;
+
+    const tryCached = (candidate: string): VirtualBinFile | undefined => {
+      const exact = this.romDiskFiles.get(candidate);
+      if (exact) return exact;
+      if (!candidate.includes('.')) {
+        for (const ext of fallbackExts) {
+          const hit = this.romDiskFiles.get(`${candidate}${ext}`);
+          if (hit) return hit;
+        }
+      }
+      return undefined;
+    };
+
+    const cachedDirect = tryCached(key);
+    if (cachedDirect) return cachedDirect;
+
+    const fat83 = toFat83Filename(key);
+    if (fat83 && fat83 !== key) {
+      const cachedTrunc = tryCached(fat83);
+      if (cachedTrunc) return cachedTrunc;
+    }
+
+    const normRawPath = rawName
+      .trim()
+      .replace(/^["']|["']$/g, '')
+      .replace(/^[A-Za-z0-9]{1,4}:/, '')
+      .replace(/\\/g, '/')
+      .replace(/^\/+/, '')
+      .trim()
+      .toUpperCase();
+
+    if (normRawPath) {
+      for (const entry of this.romDiskFiles.values()) {
+        if (!entry.relativePath) continue;
+        const relUpper = entry.relativePath.replace(/\\/g, '/').toUpperCase();
+        if (relUpper === normRawPath || relUpper.endsWith(`/${normRawPath}`)) {
+          return entry;
+        }
+      }
+    }
+
+    // Lazy read from H.PHYD-backed FAT12 volume
+    if (this.romDiskVolume) {
+      const findVolEntry = (candidate: string): SectorFat12Entry | undefined => {
+        const exact = this.romDiskVolume!.entries.find((e) => e.name === candidate);
+        if (exact) return exact;
+        if (!candidate.includes('.')) {
+          for (const ext of fallbackExts) {
+            const full = `${candidate}${ext}`;
+            const hit = this.romDiskVolume!.entries.find((e) => e.name === full);
+            if (hit) return hit;
+          }
+        }
+        return undefined;
+      };
+
+      let match = findVolEntry(key);
+      if (!match && fat83 && fat83 !== key) {
+        match = findVolEntry(fat83);
+      }
+      if (!match && normRawPath) {
+        match = this.romDiskVolume.entries.find((e) => {
+          const relUpper = e.path.replace(/\\/g, '/').toUpperCase();
+          return relUpper === normRawPath || relUpper.endsWith(`/${normRawPath}`);
+        });
+      }
+
+      if (match) {
+        const bytes = this.romDiskVolume.readFileBytes(match);
+        const parsed = parseBinFile(match.name, bytes, match.path);
+        this.romDiskFiles.set(parsed.name, parsed);
+        return parsed;
+      }
+    }
+
     return undefined;
   }
+
+  private listRomDiskFilenames(): string[] {
+    this.ensureRomDiskMounted();
+    const names = new Set<string>();
+    for (const key of this.romDiskFiles.keys()) {
+      names.add(key);
+    }
+    if (this.romDiskVolume) {
+      for (const entry of this.romDiskVolume.entries) {
+        names.add(entry.name);
+      }
+    }
+    return Array.from(names);
+  }
+
 
   public getBinFile(rawName: string): VirtualBinFile | undefined {
     return this.getDiskFile(rawName, ['.BIN', '.ROM', '.DAT']);
@@ -1638,6 +1940,10 @@ export class BasicInterpreter {
     this.opllIoLogged = false;
     this.ppiPortC = 0;
     this.activeZ80Task = null;
+    this.pendingNewsttCommand = null;
+    this.pendingNewsttRunRam = null;
+    this.isDirectNewsttProgram = false;
+    this.pendingRomPostBoot = null;
     this.completedUsrResults = [];
     this.currentStmtUsrOrdinal = 0;
     this.interSlotReturnStack = [];
@@ -1703,6 +2009,10 @@ export class BasicInterpreter {
       this.completedUsrResults = [];
       this.currentStmtUsrOrdinal = 0;
     }
+    this.pendingNewsttCommand = null;
+    this.pendingNewsttRunRam = null;
+    this.isDirectNewsttProgram = false;
+    this.pendingRomPostBoot = null;
     this.interSlotReturnStack = [];
     this.initSystemHooks();
     this.ram[0xfb3f] = 0; // MUSICF: stop BIOS background music
@@ -3311,28 +3621,7 @@ export class BasicInterpreter {
               highMem = Math.floor(this.evalNum(args[1])) & 0xffff;
             }
           }
-          this.vars.clear();
-          this.arrays.clear();
-          this.varPtrMap.clear();
-          this.varPtrReverseMap.clear();
-          this.nextVarPtrAddr = 0x8800;
-          this.forStack = [];
-          this.gosubStack = [];
-          this.dataPtr = 0;
-          if (highMem !== null) {
-            // Self-modifying loaders (e.g. DM-SYSTEM2) patch `CLEAR 200,&H0` in RAM to restore HIMEM;
-            // treat 0 as restoring default HIMEM (&HF380).
-            const effectiveHimem = highMem === 0 ? 0xf380 : highMem;
-            if (effectiveHimem >= 0x8000 && effectiveHimem <= 0xf380) {
-              this.ram[0xfc4a] = effectiveHimem & 0xff;
-              this.ram[0xfc4b] = (effectiveHimem >> 8) & 0xff;
-              this.ram[0xf672] = effectiveHimem & 0xff;
-              this.ram[0xf673] = (effectiveHimem >> 8) & 0xff;
-              const stkTop = Math.max(0x8000, effectiveHimem - Math.min(stringSpace, 0x2000)) & 0xffff;
-              this.ram[0xf674] = stkTop & 0xff;
-              this.ram[0xf675] = (stkTop >> 8) & 0xff;
-            }
-          }
+          this.applyBasicClear(stringSpace, highMem);
           return false;
         }
         case 'LET':
@@ -3352,8 +3641,7 @@ export class BasicInterpreter {
           this.execClose(rest);
           return false;
         case 'BLOAD':
-          this.execBload(rest);
-          return false;
+          return this.execBload(rest);
         case 'BSAVE':
           this.execBsave(rest);
           return false;
@@ -3864,10 +4152,87 @@ export class BasicInterpreter {
     return offset + 1;
   }
 
+  private tryDispatchCartRomCall(trimmed: string): boolean {
+    if (
+      (!this.megaRom && !this.cartRom) ||
+      this.cartRomStmtAddr < 0x4010 ||
+      this.cartRomStmtAddr >= 0xc000
+    ) {
+      return false;
+    }
+    const nameMatch = trimmed.match(/^([A-Za-z_][A-Za-z0-9_$%#!]*)(.*)$/);
+    if (!nameMatch) return false;
+    const procName = nameMatch[1].toUpperCase().slice(0, 15);
+    const argTail = nameMatch[2] ?? '';
+
+    // Write null-terminated uppercase statement name to MSX BASIC PROCNM (&HFD89..&HFD98)
+    this.ram.fill(0, 0xfd89, 0xfd99);
+    for (let i = 0; i < procName.length; i++) {
+      this.ram[0xfd89 + i] = procName.charCodeAt(i) & 0xff;
+    }
+    // Write raw argument tail to MSX BASIC BUF (&HF55E) for STMT handler parsing via CHRGTR/HL
+    const bufAddr = 0xf55e;
+    const maxArgLen = Math.min(250, argTail.length);
+    for (let i = 0; i < maxArgLen; i++) {
+      this.ram[bufAddr + i] = argTail.charCodeAt(i) & 0xff;
+    }
+    this.ram[bufAddr + maxArgLen] = 0x00;
+
+    const firstArgByte = this.ram[bufAddr];
+    const savedSlotReg = this.primarySlotReg;
+    this.primarySlotReg = this.cartRomSlotReg;
+    const romLabel = this.cartRomName ? `ROM "${this.cartRomName}" STMT` : 'ROM STMT';
+    this.debugLog.info('CALL', `カートリッジ STMT (${hex16(this.cartRomStmtAddr)}) へ CALL ${procName} を転送`, {
+      pc: this.cartRomStmtAddr,
+      detail: `PROCNM="${procName}" HL=${hex16(bufAddr)} &HA8=${hex8(this.cartRomSlotReg)}`,
+    });
+    this.runZ80Routine(
+      this.cartRomStmtAddr,
+      0,
+      `${romLabel} (${procName})`,
+      'stmt',
+      undefined,
+      2,
+      0,
+      undefined,
+      undefined,
+      {
+        hl: bufAddr,
+        a: firstArgByte,
+        f: firstArgByte === 0 ? FLAG_Z : 0,
+      }
+    );
+    this.primarySlotReg = savedSlotReg;
+    // MSX BASIC STMT convention: Carry CLEAR = handled by ROM, Carry SET = unrecognized command
+    return (this.z80.f & FLAG_C) === 0;
+  }
+
   private execCall(rest: string): boolean {
     const trimmed = rest.trim();
     const upper = trimmed.toUpperCase();
     if (!upper) return false;
+
+    // Numeric address CALL (e.g. CALL &HC000 or CALL 49152) executes Z80 machine code directly
+    if (/^(?:&[HOB]|[0-9(+-])/i.test(trimmed)) {
+      const addr = Math.floor(this.evalNum(trimmed)) & 0xffff;
+      this.debugLog.info('CALL', `CALL ${hex16(addr)} 呼出`, {
+        pc: addr,
+      });
+      this.runZ80Routine(addr, 0, 'CALL', 'stmt');
+      return false;
+    }
+
+    // Authentic MSX BASIC behavior: dispatch named CALL statements to mounted cartridge ROM STMT (&H4004) first;
+    // if the ROM returns with Carry SET, fall through to built-in BASIC extension handlers.
+    if (this.tryDispatchCartRomCall(trimmed)) {
+      if (this.pendingNewsttRunRam && this.runPendingNewsttRunRam()) {
+        return true;
+      }
+      if (this.pendingNewsttCommand && this.runPendingNewsttCommand()) {
+        return true;
+      }
+      return false;
+    }
 
     // MSX-BASIC 4.0/4.1 (MSX turbo R): CALL PAUSE [<time>] / CALL PAUSE(<time>) / _PAUSE [<time>]
     if (/^PAUSE(?=$|[\s(0-9&+-])/i.test(upper)) {
@@ -3968,15 +4333,6 @@ export class BasicInterpreter {
       });
       return false;
     }
-    // Numeric address CALL (e.g. CALL &HC000 or CALL 49152) executes Z80 machine code
-    if (/^(?:&[HOB]|[0-9(+-])/i.test(trimmed)) {
-      const addr = Math.floor(this.evalNum(trimmed)) & 0xffff;
-      this.debugLog.info('CALL', `CALL ${hex16(addr)} 呼出`, {
-        pc: addr,
-      });
-      this.runZ80Routine(addr, 0, 'CALL', 'stmt');
-      return false;
-    }
     // Gracefully accept other extension CALL statements (CALL PCMPLAY, CALL MEMINI, etc.)
     this.debugLog.warn('CALL', `未対応の拡張 CALL: ${trimmed}`, {
       dedupeKey: `call-ext|${upper}`,
@@ -4019,9 +4375,14 @@ export class BasicInterpreter {
     this.page1Ram.fill(0x00);
     this.page1RamBloaded = false;
     this.cartRom = null;
+    this.megaRom = null;
+    this.clearRomDiskMount();
     this.cartRomStartAddr = 0x4000;
     this.cartRomEndAddr = 0x7fff;
     this.cartRomName = null;
+    this.cartRomStmtAddr = 0;
+    this.cartRomDevAddr = 0;
+    this.cartRomSlotReg = 0xf0;
     this.mapperRegs.set([3, 2, 1, 0]);
     this.mapperExtraBanks.clear();
     this.bdosDtaAddr = 0x0080;
@@ -4863,6 +5224,18 @@ export class BasicInterpreter {
     strArgLoc?: UsrStringArgLoc,
     origArgStr?: string
   ): BasicVal {
+    const postSlotReg = this.primarySlotReg & 0xff;
+    const postBanks = this.megaRom ? this.megaRom.getBanks() : null;
+    const preResetTrace =
+      this.pendingRomPostBoot && !this.pendingRomPostBoot.initReturned
+        ? this.z80
+            .getRecentTrace(5)
+            .map(
+              (t) =>
+                `${hex16(t.pc)}[${t.bytes.map((b) => b.toString(16).toUpperCase().padStart(2, '0')).join(' ')}]`
+            )
+            .join(' -> ')
+        : '';
     this.flushVramWriteSummary();
     this.interSlotReturnStack = [];
     this.waitingForBlockingKey = false;
@@ -4895,18 +5268,26 @@ export class BasicInterpreter {
       retVal = dacAfter >= 0x8000 ? dacAfter - 0x10000 : dacAfter;
     }
 
+    let romDiagSuffix = '';
+    if (this.pendingRomPostBoot && !this.pendingRomPostBoot.initReturned) {
+      this.pendingRomPostBoot.initReturned = true;
+      const hookSummary = this.describeInstalledRomHooks();
+      const bankSummary = postBanks ? ` BANKS=[${postBanks.join(',')}]` : '';
+      romDiagSuffix = ` | &HA8=${hex8(postSlotReg)}${bankSummary} DE=${hex16(this.z80.de)} BC=${hex16(this.z80.bc)} SP=${hex16(this.z80.sp)} HOOKS=${hookSummary}${preResetTrace ? ` | trace: ${preResetTrace}` : ''}`;
+    }
+
     if (halted) {
       this.debugLog.warn('Z80', `${callerLabel} (${hex16(addr)}) HALT 命令で終了 (${totalSteps} steps)`, {
         pc: this.z80.pc,
         step: totalSteps,
-        detail: `HL=${hex16(this.z80.hl)} A=${hex8(this.z80.a)}${retSuffix}`,
+        detail: `HL=${hex16(this.z80.hl)} A=${hex8(this.z80.a)}${retSuffix}${romDiagSuffix}`,
         dedupeKey: `z80-halt|${addr}|${this.z80.pc}`,
       });
     } else {
       this.debugLog.info('Z80', `${callerLabel} (${hex16(addr)}) 終了 (${totalSteps} steps)`, {
         pc: addr & 0xffff,
         step: totalSteps,
-        detail: `戻り値 HL=${hex16(this.z80.hl)} A=${hex8(this.z80.a)}${retSuffix}`,
+        detail: `戻り値 HL=${hex16(this.z80.hl)} A=${hex8(this.z80.a)}${retSuffix}${romDiagSuffix}`,
         dedupeKey: `z80-ret|${callerLabel}|${addr}`,
       });
     }
@@ -4924,7 +5305,8 @@ export class BasicInterpreter {
     valType = 2,
     usrOrdinal = 0,
     strArgLoc?: UsrStringArgLoc,
-    origArgStr?: string
+    origArgStr?: string,
+    regOverrides?: { a?: number; f?: number; hl?: number; de?: number; bc?: number }
   ): BasicVal {
     this.interSlotReturnStack = [];
     this.syncSystemWorkAreaToRam();
@@ -4942,16 +5324,19 @@ export class BasicInterpreter {
     this.ram[0xf7f8] = arg16 & 0xff;
     this.ram[0xf7f9] = (arg16 >> 8) & 0xff;
 
-    this.z80.a = valType & 0xff;
+    this.z80.a = regOverrides?.a !== undefined ? regOverrides.a & 0xff : valType & 0xff;
     this.z80.f =
-      valType === 2
-        ? FLAG_C | FLAG_S | FLAG_PV
-        : valType === 3
-          ? FLAG_Z | FLAG_PV
-          : 0;
-    this.z80.bc = 0;
-    this.z80.de = valType === 3 ? arg16 : 0xf7f8;
-    this.z80.hl = 0xf7f6;
+      regOverrides?.f !== undefined
+        ? regOverrides.f & 0xff
+        : valType === 2
+          ? FLAG_C | FLAG_S | FLAG_PV
+          : valType === 3
+            ? FLAG_Z | FLAG_PV
+            : 0;
+    this.z80.bc = regOverrides?.bc !== undefined ? regOverrides.bc & 0xffff : 0;
+    this.z80.de =
+      regOverrides?.de !== undefined ? regOverrides.de & 0xffff : valType === 3 ? arg16 : 0xf7f8;
+    this.z80.hl = regOverrides?.hl !== undefined ? regOverrides.hl & 0xffff : 0xf7f6;
 
     // Place Z80 stack safely below USR string buffer (&HF1F8..&HF2FF) and Disk-BASIC work area
     // using STKTOP (&HF674) when valid and <= &HF180.
@@ -4969,7 +5354,13 @@ export class BasicInterpreter {
     this.z80RasterSliceActive = true;
     this.display.beginRasterFrame();
     this.audio.beginZ80PcmFrame(budget);
-    const slice = this.z80.stepSlice(budget);
+    this.z80InStepSlice = true;
+    let slice: ReturnType<Z80Cpu['stepSlice']>;
+    try {
+      slice = this.z80.stepSlice(budget);
+    } finally {
+      this.z80InStepSlice = false;
+    }
     this.syncZ80RasterScanline();
     this.z80RasterSliceActive = false;
     this.display.endRasterFrame();
@@ -5029,7 +5420,13 @@ export class BasicInterpreter {
     this.z80RasterSliceActive = true;
     this.display.beginRasterFrame();
     this.audio.beginZ80PcmFrame(budget);
-    const slice = this.z80.stepSlice(budget);
+    this.z80InStepSlice = true;
+    let slice: ReturnType<Z80Cpu['stepSlice']>;
+    try {
+      slice = this.z80.stepSlice(budget);
+    } finally {
+      this.z80InStepSlice = false;
+    }
     this.syncZ80RasterScanline();
     this.z80RasterSliceActive = false;
     this.display.endRasterFrame();
@@ -5056,6 +5453,18 @@ export class BasicInterpreter {
         this.status = 'READY';
         this.callbacks.onStatusChange('READY', null);
       } else if (task.mode === 'stmt') {
+        if (this.pendingNewsttRunRam && this.runPendingNewsttRunRam()) {
+          return;
+        }
+        if (this.pendingNewsttCommand && this.runPendingNewsttCommand()) {
+          return;
+        }
+        if (this.pendingRomPostBoot) {
+          const startedNext = this.continueRomPostBoot(false);
+          if (startedNext) {
+            return;
+          }
+        }
         this.advancePc();
         this.callbacks.onStatusChange('RUNNING', this.program[this.pcLine]?.lineNum ?? null);
       } else if (task.mode === 'usr' && task.usrLine !== undefined && task.usrStmt !== undefined) {
@@ -5148,7 +5557,511 @@ export class BasicInterpreter {
     return (a16 | (n & 0xffff)) & 0x1ffff;
   }
 
-  private execBload(rest: string): void {
+  private describeInstalledRomHooks(): string {
+    const knownHookNames: Record<number, string> = {
+      0xfd9a: 'H.KEYI',
+      0xfd9f: 'H.TIMI',
+      0xfda4: 'H.CHPU',
+      0xfda9: 'H.DSPC',
+      0xfdae: 'H.ERAC',
+      0xfdb3: 'H.DSPF',
+      0xfdb8: 'H.ERAF',
+      0xfdbd: 'H.TOTE',
+      0xfdc2: 'H.CHGE',
+      0xfdc7: 'H.INIP',
+      0xfdcc: 'H.KEYC',
+      0xfdd1: 'H.KYEA',
+      0xfdd6: 'H.NMI',
+      0xfddb: 'H.PINL',
+      0xfde0: 'H.QINL',
+      0xfde5: 'H.INLI',
+      0xfdea: 'H.ONGO',
+      0xfdef: 'H.DSKO',
+      0xfdf4: 'H.SETS',
+      0xfdf9: 'H.NAME',
+      0xfdfe: 'H.KILL',
+      0xfe03: 'H.IPL',
+      0xfe08: 'H.COPY',
+      0xfe0d: 'H.CMD',
+      0xfe12: 'H.DSKF',
+      0xfe17: 'H.DSKI',
+      0xfe1c: 'H.ATTR',
+      0xfe21: 'H.LSET',
+      0xfe26: 'H.RSET',
+      0xfe2b: 'H.FIEL',
+      0xfe30: 'H.MKI$',
+      0xfe35: 'H.MKS$',
+      0xfe3a: 'H.MKD$',
+      0xfe3f: 'H.CVI',
+      0xfe44: 'H.CVS',
+      0xfe49: 'H.CVD',
+      0xfe4e: 'H.GETP',
+      0xfe53: 'H.SETF',
+      0xfe58: 'H.NOFO',
+      0xfe5d: 'H.NULO',
+      0xfe62: 'H.NTFL',
+      0xfe67: 'H.MERG',
+      0xfe6c: 'H.SAVE',
+      0xfe71: 'H.BINS',
+      0xfe76: 'H.BINL',
+      0xfe7b: 'H.FILE',
+      0xfe80: 'H.DGET',
+      0xfe85: 'H.FILO',
+      0xfe8a: 'H.INDS',
+      0xfe8f: 'H.RSLF',
+      0xfe94: 'H.SAVD',
+      0xfe99: 'H.LOC',
+      0xfe9e: 'H.LOF',
+      0xfea3: 'H.EOF',
+      0xfea8: 'H.FPOS',
+      0xfead: 'H.BAKU',
+      0xfeb2: 'H.PARD',
+      0xfeb7: 'H.NODE',
+      0xfebc: 'H.POSD',
+      0xfec1: 'H.DEVN',
+      0xfec6: 'H.GEND',
+      0xfecb: 'H.RUNC',
+      0xfed0: 'H.CLEA',
+      0xfed5: 'H.LOPD',
+      0xfeda: 'H.STKE',
+      0xfedf: 'H.ISFL',
+      0xfee4: 'H.OUTD',
+      0xfee9: 'H.CRDO',
+      0xfeee: 'H.DSKC',
+      0xfef3: 'H.DOGR',
+      0xfef8: 'H.PRGE',
+      0xfefd: 'H.ERRP',
+      0xff02: 'H.ERRF',
+      0xff07: 'H.READ',
+      0xff0c: 'H.MAIN',
+      0xff11: 'H.DIRD',
+      0xff16: 'H.FINI',
+      0xff1b: 'H.FINE',
+      0xff20: 'H.CRUN',
+      0xff25: 'H.CRUS',
+      0xff2a: 'H.ISRE',
+      0xff2f: 'H.NTFN',
+      0xff34: 'H.NOTR',
+      0xff39: 'H.SNGF',
+      0xff3e: 'H.NEWS',
+      0xff43: 'H.GONE',
+      0xff48: 'H.CHRG',
+      0xff4d: 'H.RETU',
+      0xff52: 'H.PRTF',
+      0xff57: 'H.COMP',
+      0xff5c: 'H.FINP',
+      0xff61: 'H.TRMN',
+      0xff66: 'H.FRME',
+      0xff6b: 'H.NTPL',
+      0xff70: 'H.EVAL',
+      0xff75: 'H.OKNO',
+      0xff7a: 'H.FING',
+      0xff7f: 'H.ISMI',
+      0xff84: 'H.WIDT',
+      0xff89: 'H.LIST',
+      0xff8e: 'H.BUFL',
+      0xff93: 'H.FRQI',
+      0xff98: 'H.SCNE',
+      0xff9d: 'H.FRET',
+      0xffa2: 'H.PTRG',
+      0xffa7: 'H.PHYD',
+      0xffac: 'H.FORM',
+      0xffb1: 'H.ERRO',
+      0xffb6: 'H.LPTO',
+      0xffbb: 'H.LPTS',
+      0xffc0: 'H.SCRE',
+      0xffc5: 'H.PLAY',
+      0xffca: 'H.EXTBIO',
+    };
+    const active: string[] = [];
+    for (let addr = 0xfd9a; addr <= 0xffca; addr += 5) {
+      const op = this.ram[addr];
+      if (op !== 0xc9 && op !== 0x00) {
+        const name = knownHookNames[addr] ?? hex16(addr);
+        const bytes = Array.from(this.ram.subarray(addr, addr + 5))
+          .map((b) => b.toString(16).toUpperCase().padStart(2, '0'))
+          .join(' ');
+        active.push(`${name}=[${bytes}]`);
+      }
+    }
+    return active.length > 0 ? active.join(', ') : 'none';
+  }
+
+  private prepareRomPostBoot(
+    romLabel: string,
+    headerBase: number,
+    romSlotReg: number
+  ): { statementAddr: number; deviceAddr: number; textAddr: number } {
+    // Disarm all MSX BIOS hooks (&HFD9A..&HFFCA) and reset cold-boot Disk/Slot tables
+    // (MASTERS &HF348, DRVTBL &HFB21..&HFB28, SLTWRK &HFD09..&HFD88) so Disk-ROMs / MegaROMs
+    // observe an authentic MSX cold-boot state and installed hooks are cleanly detected.
+    this.ram.fill(0xc9, 0xfd9a, 0xffcb);
+    this.ram[0xf348] = 0x00; // MASTERS: clear pre-installed Disk-ROM slot before cartridge INIT
+    this.ram.fill(0x00, 0xfb21, 0xfb29); // DRVTBL: 0 drives registered prior to INIT
+    this.ram.fill(0x00, 0xfd09, 0xfd89); // SLTWRK: clean 2-byte per-slot work area table
+    let statementAddr = 0;
+    let deviceAddr = 0;
+    let textAddr = 0;
+    if (
+      headerBase >= 0 &&
+      this.readCartRomByte(headerBase) === 0x41 &&
+      this.readCartRomByte(headerBase + 1) === 0x42
+    ) {
+      statementAddr =
+        this.readCartRomByte(headerBase + 4) | (this.readCartRomByte(headerBase + 5) << 8);
+      deviceAddr =
+        this.readCartRomByte(headerBase + 6) | (this.readCartRomByte(headerBase + 7) << 8);
+      textAddr =
+        this.readCartRomByte(headerBase + 8) | (this.readCartRomByte(headerBase + 9) << 8);
+      // Populate SLTATR (&HFCC9..&HFD08) for Slot 2 (primary=2, sub=0, page=1 or 2)
+      const page = (headerBase >> 14) & 0x03;
+      const sltatrIdx = 2 * 16 + page;
+      let attr = 0;
+      if (textAddr !== 0) attr |= 0x80;
+      if (deviceAddr !== 0) attr |= 0x40;
+      if (statementAddr !== 0) attr |= 0x20;
+      this.ram[0xfcc9 + sltatrIdx] = attr;
+    }
+
+    this.cartRomStmtAddr = statementAddr;
+    this.cartRomDevAddr = deviceAddr;
+    this.cartRomSlotReg = romSlotReg;
+
+    this.pendingRomPostBoot = {
+      romLabel,
+      headerBase,
+      statementAddr,
+      deviceAddr,
+      textAddr,
+      romSlotReg,
+      initReturned: false,
+      pendingHooks: [
+        { name: 'H.STKE', addr: 0xfeda },
+        { name: 'H.CLEA', addr: 0xfed0 },
+        { name: 'H.RUNC', addr: 0xfecb },
+        { name: 'H.LOPD', addr: 0xfed5 },
+        { name: 'H.MAIN', addr: 0xff0c },
+        { name: 'H.DIRD', addr: 0xff11 },
+        { name: 'H.OKNO', addr: 0xff75 },
+        { name: 'H.PINL', addr: 0xfddb },
+        { name: 'H.INLI', addr: 0xfde5 },
+      ],
+    };
+    return { statementAddr, deviceAddr, textAddr };
+  }
+
+  private runRomBasicText(textAddr: number, romLabel: string): boolean {
+    if (textAddr < 0x4010 || textAddr >= 0xc000) return false;
+    // Standard MSX ROM BASIC TEXT starts with a 0x00 byte followed by linked tokenized lines
+    // ending with 0x00 0x00. detokenizeMsxBasic expects a leading 0xFF marker.
+    const maxLen = Math.min(0x8000, 0xc000 - textAddr);
+    const buf = new Uint8Array(maxLen);
+    buf[0] = 0xff;
+    let len = 1;
+    let addr = textAddr + (this.readCartRomByte(textAddr) === 0x00 ? 1 : 0);
+    const linePtrMap = new Map<number, number>();
+    const readRom = (a: number): number => this.readCartRomByte(a);
+    while (len + 4 < maxLen && addr + 2 < 0xc000) {
+      const lineStart = addr;
+      const nextLo = readRom(addr);
+      const nextHi = readRom(addr + 1);
+      buf[len++] = nextLo;
+      buf[len++] = nextHi;
+      addr += 2;
+      const nextPtr = nextLo | (nextHi << 8);
+      if (nextPtr === 0x0000) break;
+      if (addr + 2 >= 0xc000) break;
+      const lineLo = readRom(addr++);
+      const lineHi = readRom(addr++);
+      buf[len++] = lineLo;
+      buf[len++] = lineHi;
+      linePtrMap.set(lineStart, lineLo | (lineHi << 8));
+
+      const copied = copyTokenizedBasicLineBody(readRom, addr, 0xc000, buf, len, maxLen);
+      len += copied.bytesWritten;
+      addr = copied.nextAddr;
+      if (!copied.terminated && len < maxLen) {
+        buf[len++] = 0x00;
+      }
+      if (nextPtr > lineStart && nextPtr <= lineStart + 512 && nextPtr < 0xc000) {
+        addr = nextPtr;
+      }
+    }
+    const source = detokenizeMsxBasic(buf.subarray(0, len), { linePtrMap });
+    if (!source.trim()) return false;
+
+    const fixResult = autoFixBasicProgram(source);
+    const parsed = this.parseProgram(fixResult.code);
+    if (parsed.lines.length === 0) return false;
+
+    this.program = parsed.lines;
+    this.dataPool = parsed.dataPool;
+    this.lineIndexMap.clear();
+    this.program.forEach((l, idx) => this.lineIndexMap.set(l.lineNum, idx));
+    this.syncProgramTextToRam();
+    this.pcLine = 0;
+    this.pcStmt = 0;
+    this.debugLog.info(
+      'BLOAD',
+      `${romLabel} ROM内BASICテキスト (${hex16(textAddr)}) を起動 (${this.program.length}行)`
+    );
+    return true;
+  }
+
+  private applyBasicClear(stringSpace: number, highMem: number | null): void {
+    this.vars.clear();
+    this.arrays.clear();
+    this.varPtrMap.clear();
+    this.varPtrReverseMap.clear();
+    this.nextVarPtrAddr = 0x8800;
+    this.forStack = [];
+    this.gosubStack = [];
+    this.dataPtr = 0;
+    if (highMem !== null) {
+      // Self-modifying loaders (e.g. DM-SYSTEM2) patch `CLEAR 200,&H0` in RAM to restore HIMEM;
+      // treat 0 as restoring default HIMEM (&HF380).
+      const effectiveHimem = highMem === 0 ? 0xf380 : highMem;
+      if (effectiveHimem >= 0x8000 && effectiveHimem <= 0xf380) {
+        this.ram[0xfc4a] = effectiveHimem & 0xff;
+        this.ram[0xfc4b] = (effectiveHimem >> 8) & 0xff;
+        this.ram[0xf672] = effectiveHimem & 0xff;
+        this.ram[0xf673] = (effectiveHimem >> 8) & 0xff;
+        this.ram[0xf69b] = effectiveHimem & 0xff;
+        this.ram[0xf69c] = (effectiveHimem >> 8) & 0xff;
+        const stkTop = Math.max(0x8000, effectiveHimem - Math.min(stringSpace, 0x2000)) & 0xffff;
+        this.ram[0xf674] = stkTop & 0xff;
+        this.ram[0xf675] = (stkTop >> 8) & 0xff;
+      }
+    }
+    // Reset ARYTAB (&HF6C4) and STREND (&HF6C6) to VARTAB (&HF6C2), preserving TXTTAB program RAM
+    const varTabLo = this.ram[0xf6c2];
+    const varTabHi = this.ram[0xf6c3];
+    this.ram[0xf6c4] = varTabLo;
+    this.ram[0xf6c5] = varTabHi;
+    this.ram[0xf6c6] = varTabLo;
+    this.ram[0xf6c7] = varTabHi;
+  }
+
+  private runBasicProgramFromTxttab(startLine: number | null, reason: string): boolean {
+    const txttab = (this.ram[0xf676] | (this.ram[0xf677] << 8)) & 0xffff;
+    let useCartRom = false;
+    if (txttab >= 0x4000 && txttab < 0x8000) {
+      if (!this.isCartRomAddr(txttab)) return false;
+      useCartRom = true;
+    } else if (txttab >= 0x8000) {
+      const ramNext = this.ram[txttab] | (this.ram[(txttab + 1) & 0xffff] << 8);
+      if (ramNext === 0) {
+        if (txttab < 0xc000 && this.isCartRomAddr(txttab)) {
+          const romNext =
+            this.readCartRomByte(txttab) | (this.readCartRomByte((txttab + 1) & 0xffff) << 8);
+          if (romNext !== 0) {
+            useCartRom = true;
+          }
+        }
+      }
+    } else {
+      return false;
+    }
+
+    const readByte = (addr: number): number =>
+      useCartRom ? this.readCartRomByte(addr & 0xffff) : this.ram[addr & 0xffff];
+
+    const firstNext = readByte(txttab) | (readByte((txttab + 1) & 0xffff) << 8);
+    if (firstNext === 0x0000) {
+      const preview = Array.from({ length: 8 }, (_, i) =>
+        readByte((txttab + i) & 0xffff)
+          .toString(16)
+          .toUpperCase()
+          .padStart(2, '0')
+      ).join(' ');
+      this.debugLog.info(
+        'BASIC',
+        `${reason}: TXTTAB (${hex16(txttab)}) に有効なBASICプログラムが見つかりません`,
+        { detail: `bytes=[${preview}]` }
+      );
+      return false;
+    }
+
+    const upperBound = useCartRom ? 0xc000 : 0xf400;
+    const maxLen = Math.min(0x8000, Math.max(0, upperBound - txttab) + 4);
+    const buf = new Uint8Array(maxLen);
+    buf[0] = 0xff;
+    let len = 1;
+    let addr = txttab;
+    let lineGuard = 0;
+    const linePtrMap = new Map<number, number>();
+
+    while (len + 4 < maxLen && addr + 2 < upperBound && lineGuard < 4096) {
+      lineGuard++;
+      const lineStart = addr;
+      const nextLo = readByte(addr);
+      const nextHi = readByte(addr + 1);
+      buf[len++] = nextLo;
+      buf[len++] = nextHi;
+      addr += 2;
+      const nextPtr = nextLo | (nextHi << 8);
+      if (nextPtr === 0x0000) break;
+      if (addr + 2 >= upperBound) break;
+      const lineLo = readByte(addr++);
+      const lineHi = readByte(addr++);
+      buf[len++] = lineLo;
+      buf[len++] = lineHi;
+      linePtrMap.set(lineStart, lineLo | (lineHi << 8));
+
+      const copied = copyTokenizedBasicLineBody(readByte, addr, upperBound, buf, len, maxLen);
+      len += copied.bytesWritten;
+      addr = copied.nextAddr;
+      if (!copied.terminated && len < maxLen) {
+        buf[len++] = 0x00;
+      }
+      if (nextPtr > lineStart && nextPtr <= lineStart + 512 && nextPtr < upperBound) {
+        addr = nextPtr;
+      }
+    }
+
+    const source = detokenizeMsxBasic(buf.subarray(0, len), { linePtrMap });
+    if (!source.trim()) return false;
+
+    const fixResult = autoFixBasicProgram(source);
+    const parsed = this.parseProgram(fixResult.code);
+    if (parsed.lines.length === 0) return false;
+
+    this.program = parsed.lines;
+    this.dataPool = parsed.dataPool;
+    this.lineIndexMap.clear();
+    this.program.forEach((l, idx) => this.lineIndexMap.set(l.lineNum, idx));
+    this.audio.resetMmlState();
+    this.resetRuntimeState(true);
+    if (!useCartRom) {
+      this.primarySlotReg = 0xf0;
+    }
+    this.ensureRomDiskMounted();
+    this.isDirectNewsttProgram = false;
+    if (startLine !== null && this.lineIndexMap.has(startLine)) {
+      this.jumpToLine(startLine);
+    } else {
+      this.pcLine = 0;
+      this.pcStmt = 0;
+    }
+    const firstPreview = parsed.lines[0]?.rawText.slice(0, 60) ?? '';
+    this.debugLog.info(
+      'BASIC',
+      `${reason}: TXTTAB (${hex16(txttab)}) のBASICプログラムを起動 (${this.program.length}行)`,
+      { detail: `先頭行: ${firstPreview}` }
+    );
+    return true;
+  }
+
+  private runPendingNewsttRunRam(): boolean {
+    const req = this.pendingNewsttRunRam;
+    this.pendingNewsttRunRam = null;
+    if (!req) return false;
+    this.pendingRomPostBoot = null;
+    return this.runBasicProgramFromTxttab(req.startLine, 'NEWSTT RUN');
+  }
+
+  private runPendingNewsttCommand(): boolean {
+    const cmd = this.pendingNewsttCommand;
+    this.pendingNewsttCommand = null;
+    if (!cmd || !cmd.trim()) return false;
+    this.pendingRomPostBoot = null;
+    const fixResult = autoFixBasicProgram(`10 ${cmd.trim()}`);
+    const parsed = this.parseProgram(fixResult.code);
+    if (parsed.lines.length === 0) return false;
+    this.program = parsed.lines;
+    this.dataPool = parsed.dataPool;
+    this.lineIndexMap.clear();
+    this.program.forEach((l, idx) => this.lineIndexMap.set(l.lineNum, idx));
+    // Direct-mode NEWSTT commands execute from KBUF/BUF and must not overwrite TXTTAB RAM
+    this.isDirectNewsttProgram = true;
+    this.pcLine = 0;
+    this.pcStmt = 0;
+    this.debugLog.info('BASIC', `NEWSTT (&H4601) からのコマンドを実行: ${cmd.trim()}`);
+    return true;
+  }
+
+  /**
+   * Executes the authentic MSX BIOS post-INIT boot chain after a cartridge ROM's
+   * INIT routine returns via RET: invokes any installed startup hooks (H.STKE,
+   * H.CLEA, H.RUNC, H.LOPD, H.MAIN, H.DIRD, H.OKNO, H.PINL, H.INLI), then falls
+   * back to ROM TEXT BASIC if present.
+   * Returns true if a hook yielded/took over or a ROM BASIC program was started.
+   */
+  private continueRomPostBoot(allowYieldThrow: boolean): boolean {
+    const info = this.pendingRomPostBoot;
+    if (!info) return false;
+
+    while (info.pendingHooks.length > 0) {
+      const hook = info.pendingHooks.shift()!;
+      const op = this.ram[hook.addr];
+      if (op === 0xc9 || op === 0x00) continue;
+
+      const hookBytes = Array.from(this.ram.subarray(hook.addr, hook.addr + 5))
+        .map((b) => b.toString(16).toUpperCase().padStart(2, '0'))
+        .join(' ');
+      // Standard MSX BIOS invokes H.STKE/startup hooks with Page 0/1 = Slot 0, Page 2/3 = Slot 3 RAM.
+      // If a cartridge wrote a direct JP/CALL into Page 1 (0x4000..0x7FFF) or Page 2 ROM without RST 30h,
+      // keep the corresponding cartridge page mapped to Slot 2.
+      let hookSlotReg = 0xf0;
+      if (op === 0xc3 || op === 0xcd) {
+        const target = this.ram[hook.addr + 1] | (this.ram[hook.addr + 2] << 8);
+        if (target >= 0x4000 && target < 0x8000) {
+          hookSlotReg = 0xf8;
+        } else if (
+          target >= 0x8000 &&
+          target < 0xc000 &&
+          this.isCartRomAddr(target) &&
+          this.ram[target] === 0x00
+        ) {
+          hookSlotReg = 0xe8;
+        }
+      }
+      this.primarySlotReg = hookSlotReg;
+      this.debugLog.info(
+        'Z80',
+        `${info.romLabel} INIT 復帰後に ${hook.name} (${hex16(hook.addr)}) を実行`,
+        {
+          pc: hook.addr,
+          detail: `HOOK=[${hookBytes}] / &HA8=${hex8(hookSlotReg)}`,
+        }
+      );
+
+      try {
+        this.runZ80Routine(hook.addr, 0, `${info.romLabel} ${hook.name}`, 'stmt');
+      } catch (err) {
+        if (err === Z80_YIELD_SIGNAL) {
+          if (allowYieldThrow) {
+            throw err;
+          }
+          return true;
+        }
+        this.pendingRomPostBoot = null;
+        throw err;
+      }
+
+      if (this.pendingNewsttRunRam && this.runPendingNewsttRunRam()) {
+        return true;
+      }
+      if (this.pendingNewsttCommand && this.runPendingNewsttCommand()) {
+        return true;
+      }
+    }
+
+    this.pendingRomPostBoot = null;
+    this.ensureRomDiskMounted();
+    if (info.textAddr >= 0x4010 && info.textAddr < 0xc000) {
+      return this.runRomBasicText(info.textAddr, info.romLabel);
+    }
+    if (info.statementAddr >= 0x4010 && info.statementAddr < 0xc000) {
+      this.debugLog.info(
+        'BLOAD',
+        `${info.romLabel} INIT 完了 (拡張 CALL STMT=${hex16(info.statementAddr)}${info.deviceAddr ? ` / DEV=${hex16(info.deviceAddr)}` : ''} を登録済 — BASIC から CALL 命令で呼出可能)`
+      );
+    }
+    return false;
+  }
+
+  private execBload(rest: string): boolean {
     const args = this.splitTopLevelArgs(rest);
     if (args.length < 1 || !args[0].trim()) {
       throw new BasicRuntimeError('Missing operand', 'BLOAD にはファイル名が必要です');
@@ -5180,6 +6093,38 @@ export class BasicInterpreter {
       binFile = this.listBinFiles().find((f) => f.fileKind === 'bin');
     }
     if (!binFile) {
+      if (this.ram[0xfe76] !== 0xc9 && this.ram[0xfe76] !== 0x00) {
+        const argParts: string[] = [`"${rawFilename}"`];
+        if (loadToVram) argParts.push('S');
+        if (autoRun) argParts.push('R');
+        if (hasOffset) argParts.push(String(offset & 0xffff));
+        const bufStr = argParts.join(',');
+        const bufAddr = 0xf55e;
+        const maxLen = Math.min(250, bufStr.length);
+        for (let i = 0; i < maxLen; i++) {
+          this.ram[bufAddr + i] = bufStr.charCodeAt(i) & 0xff;
+        }
+        this.ram[bufAddr + maxLen] = 0x00;
+        const savedSlotReg = this.primarySlotReg;
+        this.primarySlotReg = 0xf0;
+        this.debugLog.info('BLOAD', `H.BINL (&HFE76) へ BLOAD ${bufStr} を転送`, {
+          pc: 0xfe76,
+          detail: `HL=${hex16(bufAddr)}`,
+        });
+        this.runZ80Routine(0xfe76, 0, 'H.BINL (BLOAD)', 'stmt', undefined, 2, 0, undefined, undefined, {
+          hl: bufAddr,
+          a: this.ram[bufAddr],
+          f: this.ram[bufAddr] === 0 ? FLAG_Z : 0,
+        });
+        this.primarySlotReg = savedSlotReg;
+        if (this.pendingNewsttRunRam && this.runPendingNewsttRunRam()) {
+          return true;
+        }
+        if (this.pendingNewsttCommand && this.runPendingNewsttCommand()) {
+          return true;
+        }
+        return false;
+      }
       const displayName = normalizedName || rawFilename;
       this.debugLog.error('BLOAD', `BLOAD "${displayName}" 失敗: 仮想ディスクにファイルが見つかりません`);
       if (this.display.screenMode < 2) {
@@ -5195,7 +6140,7 @@ export class BasicInterpreter {
           53
         );
       }
-      return;
+      return false;
     }
 
     if (loadToVram) {
@@ -5222,11 +6167,14 @@ export class BasicInterpreter {
         `BLOAD "${binFile.name}",S -> VRAM ${addrLabel} (${binFile.payloadLength}B)`
       );
       this.display.render();
-      return;
+      return false;
     }
 
     if (binFile.isRom) {
       if (binFile.isMegaRom) {
+        const detection = detectMegaRomMapper(binFile.bytes);
+        const mapperType = binFile.megaRomMapper ?? detection.mapper;
+        const mapper = new MegaRomMapper(binFile.bytes, mapperType);
         const sizeKb = Math.round(binFile.bytes.length / 1024);
         const hdrLabel =
           binFile.romHeaderOffset === 0
@@ -5234,20 +6182,59 @@ export class BasicInterpreter {
             : binFile.romHeaderOffset === 0x4000
               ? 'AB@4000'
               : 'なし';
-        this.debugLog.warn(
+
+        this.megaRom = mapper;
+        this.clearRomDiskMount();
+        this.cartRom = null;
+        this.cartRomStartAddr = 0x4000;
+        this.cartRomEndAddr = 0xbfff;
+        this.cartRomName = binFile.name;
+        this.comProgramRunning = false;
+
+        const execAddr = hasOffset
+          ? (binFile.execAddr + offset) & 0xffff
+          : binFile.execAddr & 0xffff;
+        // Page 3: Slot 3 (RAM), Page 2 & Page 1: Slot 2 (MegaROM), Page 0: Slot 0 (Main BIOS ROM)
+        const romSlotReg = ((3 << 6) | (2 << 4) | (2 << 2) | 0) & 0xff;
+        const headerBase =
+          binFile.romHeaderOffset === 0 ? 0x4000 : binFile.romHeaderOffset === 0x4000 ? 0x8000 : -1;
+        const romLabel = `MegaROM "${binFile.name}" (${mapper.label})`;
+        const hdrVecs = autoRun
+          ? this.prepareRomPostBoot(romLabel, headerBase, romSlotReg)
+          : { statementAddr: 0, deviceAddr: 0, textAddr: 0 };
+        const extraVecs: string[] = [];
+        if (hdrVecs.statementAddr) extraVecs.push(`STMT=${hex16(hdrVecs.statementAddr)}`);
+        if (hdrVecs.deviceAddr) extraVecs.push(`DEV=${hex16(hdrVecs.deviceAddr)}`);
+        if (hdrVecs.textAddr) extraVecs.push(`TEXT=${hex16(hdrVecs.textAddr)}`);
+
+        this.debugLog.info(
           'BLOAD',
-          `MegaROM "${binFile.name}" (${sizeKb}KB) はバンク切替マッパーが必要なため現在未対応です`,
+          `MegaROM "${binFile.name}"${autoRun ? ',R' : ''} -> Slot 2 &H4000〜&HBFFF (${sizeKb}KB / Mapper: ${mapper.label})`,
           {
-            pc: binFile.execAddr,
-            detail: `サイズ=${binFile.bytes.length}B / ヘッダ=${hdrLabel} / INIT=${hex16(binFile.execAddr)}`,
+            pc: autoRun ? execAddr : 0x4000,
+            detail: `マッパー=${mapper.label} (${detection.bankSizeKb}KB×${mapper.bankCount}バンク) / ${detection.reason} / ヘッダ=${hdrLabel} / INIT=${hex16(execAddr)}${extraVecs.length > 0 ? ` / ${extraVecs.join(' ')}` : ''} / &HA8=${hex8(romSlotReg)}`,
           }
         );
-        if (this.display.screenMode < 2) {
-          this.display.printLine(`MegaROM (${sizeKb}KB): ${binFile.name}`);
-          this.display.printLine('Bank-switched MegaROM (>64KB) is not supported yet');
-          this.display.render();
+
+        if (autoRun) {
+          if (this.program.length <= 1) {
+            this.ram[0x8000] = 0x00;
+            this.ram[0x8001] = 0x00;
+            this.ram[0x8002] = 0x00;
+            this.ram[0xf676] = 0x01;
+            this.ram[0xf677] = 0x80;
+            this.ram[0xf6c2] = 0x03;
+            this.ram[0xf6c3] = 0x80;
+            this.ram[0xf6c4] = 0x03;
+            this.ram[0xf6c5] = 0x80;
+            this.ram[0xf6c6] = 0x03;
+            this.ram[0xf6c7] = 0x80;
+          }
+          this.primarySlotReg = romSlotReg;
+          this.runZ80Routine(execAddr, 0, romLabel, 'stmt');
+          return this.continueRomPostBoot(true);
         }
-        return;
+        return false;
       }
 
       const loadAddr = hasOffset ? offset & 0xffff : binFile.startAddr & 0xffff;
@@ -5268,6 +6255,8 @@ export class BasicInterpreter {
         mappedEnd = loadAddr + 0x3fff;
       }
 
+      this.megaRom = null;
+      this.clearRomDiskMount();
       this.cartRom = romBuf;
       this.cartRomStartAddr = loadAddr;
       this.cartRomEndAddr = mappedEnd;
@@ -5287,23 +6276,47 @@ export class BasicInterpreter {
       const p1 = loadAddr <= 0x7fff && mappedEnd >= 0x4000 ? 2 : 0;
       const p0 = execAddr < 0x4000 && loadAddr < 0x4000 ? 2 : 0;
       const romSlotReg = ((p3 << 6) | (p2 << 4) | (p1 << 2) | p0) & 0xff;
+      const headerBase =
+        binFile.romHeaderOffset !== undefined && binFile.romHeaderOffset >= 0
+          ? (loadAddr + binFile.romHeaderOffset) & 0xffff
+          : -1;
+      const romLabel = `ROM "${binFile.name}"`;
+      const hdrVecs = autoRun
+        ? this.prepareRomPostBoot(romLabel, headerBase, romSlotReg)
+        : { statementAddr: 0, deviceAddr: 0, textAddr: 0 };
+      const extraVecs: string[] = [];
+      if (hdrVecs.statementAddr) extraVecs.push(`STMT=${hex16(hdrVecs.statementAddr)}`);
+      if (hdrVecs.deviceAddr) extraVecs.push(`DEV=${hex16(hdrVecs.deviceAddr)}`);
+      if (hdrVecs.textAddr) extraVecs.push(`TEXT=${hex16(hdrVecs.textAddr)}`);
 
       this.debugLog.info(
         'BLOAD',
         `ROM "${binFile.name}"${autoRun ? ',R' : ''} -> Slot 2 ${hex16(loadAddr)}〜${hex16(mappedEnd)} (${copyLen}B)`,
         {
           pc: autoRun ? execAddr : loadAddr,
-          detail: `INIT=${hex16(execAddr)} / ヘッダ=MSX ROM (${(binFile.romKind ?? 'rom').toUpperCase()}) / &HA8=${hex8(romSlotReg)}`,
+          detail: `INIT=${hex16(execAddr)}${extraVecs.length > 0 ? ` / ${extraVecs.join(' ')}` : ''} / ヘッダ=MSX ROM (${(binFile.romKind ?? 'rom').toUpperCase()}) / &HA8=${hex8(romSlotReg)}`,
         }
       );
 
       if (autoRun) {
-        // Disarm any stale H.KEYI / H.TIMI hooks before booting the cartridge ROM
-        this.ram.fill(0xc9, 0xfd9a, 0xfda4);
+        if (this.program.length <= 1) {
+          this.ram[0x8000] = 0x00;
+          this.ram[0x8001] = 0x00;
+          this.ram[0x8002] = 0x00;
+          this.ram[0xf676] = 0x01;
+          this.ram[0xf677] = 0x80;
+          this.ram[0xf6c2] = 0x03;
+          this.ram[0xf6c3] = 0x80;
+          this.ram[0xf6c4] = 0x03;
+          this.ram[0xf6c5] = 0x80;
+          this.ram[0xf6c6] = 0x03;
+          this.ram[0xf6c7] = 0x80;
+        }
         this.primarySlotReg = romSlotReg;
-        this.runZ80Routine(execAddr, 0, `ROM "${binFile.name}"`, 'stmt');
+        this.runZ80Routine(execAddr, 0, romLabel, 'stmt');
+        return this.continueRomPostBoot(true);
       }
-      return;
+      return false;
     }
 
     if (binFile.isCom) {
@@ -5359,7 +6372,7 @@ export class BasicInterpreter {
           this.z80.push16(0x0000);
         }
       }
-      return;
+      return false;
     }
 
     let loadAddr: number;
@@ -5422,6 +6435,7 @@ export class BasicInterpreter {
     if (autoRun) {
       this.runZ80Routine(execAddr, 0, `BLOAD "${binFile.name}"`, 'stmt');
     }
+    return false;
   }
 
   private execBsave(rest: string): void {
@@ -5547,23 +6561,35 @@ export class BasicInterpreter {
   }
 
   private isCartRomAddr(addr: number): boolean {
-    if (!this.cartRom) return false;
     const a = addr & 0xffff;
+    if (this.megaRom) {
+      return a >= 0x4000 && a <= 0xbfff;
+    }
+    if (!this.cartRom) return false;
     return a >= this.cartRomStartAddr && a <= this.cartRomEndAddr;
+  }
+
+  private readCartRomByte(addr: number): number {
+    const a = addr & 0xffff;
+    if (this.megaRom) {
+      return this.megaRom.read(a);
+    }
+    return this.cartRom ? this.cartRom[a] : 0xff;
   }
 
   /**
    * Z80 memory read supporting 4-page MSX slot banking via PPI &HA8,
    * MSX2 Memory Mapper (&HFC..&HFF) on Slot 3 RAM,
-   * mounted MSX Cartridge ROM on Slot 2 (Pages 0..2),
+   * mounted MSX Cartridge ROM / MegaROM on Slot 2 (Pages 0..2),
    * and Secondary Slot Select Register at &HFFFF when the Page 3 primary slot is expanded.
    */
   private readZ80Memory(addr: number): number {
     const a = addr & 0xffff;
     if (a < 0x4000) {
       const p0Slot = this.primarySlotReg & 0x03;
-      if (p0Slot === 0 || p0Slot === 1) return this.readBiosRomByte(a);
-      if (p0Slot === 2 && this.isCartRomAddr(a)) return this.cartRom![a];
+      if (p0Slot === 0) return this.readBiosRomByte(a);
+      if (p0Slot === 1) return this.readSubRomByte(a);
+      if (p0Slot === 2 && this.isCartRomAddr(a)) return this.readCartRomByte(a);
       if (p0Slot === 3) return this.readMapperSegment(this.mapperRegs[0], a);
       return 0xff;
     }
@@ -5572,13 +6598,13 @@ export class BasicInterpreter {
       if (p1Slot === 3) return this.readMapperSegment(this.mapperRegs[1], a - 0x4000);
       if (p1Slot === 0) return this.page1RamBloaded ? this.page1Ram[a - 0x4000] : this.ram[a];
       if (p1Slot === 1) return this.readMusicRomByte(a);
-      if (p1Slot === 2) return this.isCartRomAddr(a) ? this.cartRom![a] : this.readDiskRomByte(a);
+      if (p1Slot === 2) return this.isCartRomAddr(a) ? this.readCartRomByte(a) : this.readDiskRomByte(a);
       return 0xff;
     }
     if (a < 0xc000) {
       const p2Slot = (this.primarySlotReg >> 4) & 0x03;
       if (p2Slot === 3) return this.readMapperSegment(this.mapperRegs[2], a - 0x8000);
-      if (p2Slot === 2 && this.isCartRomAddr(a)) return this.cartRom![a];
+      if (p2Slot === 2 && this.isCartRomAddr(a)) return this.readCartRomByte(a);
       return 0xff;
     }
     if (a === 0xffff) {
@@ -5612,6 +6638,8 @@ export class BasicInterpreter {
         this.ram[a] = v;
       } else if (p1Slot === 1 && a === 0x7ff6) {
         this.opllControlReg = v;
+      } else if (p1Slot === 2 && this.megaRom) {
+        this.megaRom.write(a, v);
       }
       return;
     }
@@ -5619,6 +6647,8 @@ export class BasicInterpreter {
       const p2Slot = (this.primarySlotReg >> 4) & 0x03;
       if (p2Slot === 3) {
         this.writeMapperSegment(this.mapperRegs[2], a - 0x8000, v);
+      } else if (p2Slot === 2 && this.megaRom) {
+        this.megaRom.write(a, v);
       }
       return;
     }
@@ -5825,6 +6855,10 @@ export class BasicInterpreter {
   private readBiosRomByte(addr: number): number {
     const a16 = addr & 0xffff;
     switch (a16) {
+      case 0x0000: // Main ROM CHKRAM entry (DI)
+        return 0xf3;
+      case 0x0001: // JP opcode
+        return 0xc3;
       case 0x0006: // VDP.DR: VDP read data port base
       case 0x0007: // VDP.DW: VDP write data port base
         return 0x98;
@@ -5836,6 +6870,24 @@ export class BasicInterpreter {
         return 0x02;
       default:
         return this.ram[a16];
+    }
+  }
+
+  private readSubRomByte(addr: number): number {
+    const a16 = addr & 0xffff;
+    switch (a16) {
+      case 0x0000: // MSX2 Sub-ROM signature 'C'
+        return 0x43;
+      case 0x0001: // MSX2 Sub-ROM signature 'D'
+        return 0x44;
+      case 0x002b:
+        return 0x11;
+      case 0x002c:
+        return 0x00;
+      case 0x002d:
+        return 0x02;
+      default:
+        return 0x00;
     }
   }
 
@@ -6019,16 +7071,33 @@ export class BasicInterpreter {
         const fcb = cpu.de & 0xffff;
         const { name8, ext3 } = this.readFcbPattern(cpu, fcb);
         const matches: Array<{ name: string; bytes: Uint8Array }> = [];
+        const seen = new Set<string>();
         for (const f of this.binFiles.values()) {
           if (this.matchFcbWildcard(name8, ext3, f.name)) {
             matches.push({ name: f.name, bytes: f.bytes });
+            seen.add(f.name.toUpperCase());
           }
         }
         for (const [k, v] of this.virtualFiles) {
-          if (this.matchFcbWildcard(name8, ext3, k)) {
+          if (!seen.has(k.toUpperCase()) && this.matchFcbWildcard(name8, ext3, k)) {
             const out = new Uint8Array(v.length);
             for (let i = 0; i < v.length; i++) out[i] = v.charCodeAt(i) & 0xff;
             matches.push({ name: k, bytes: out });
+            seen.add(k.toUpperCase());
+          }
+        }
+        for (const f of this.romDiskFiles.values()) {
+          if (!seen.has(f.name.toUpperCase()) && this.matchFcbWildcard(name8, ext3, f.name)) {
+            matches.push({ name: f.name, bytes: f.bytes });
+            seen.add(f.name.toUpperCase());
+          }
+        }
+        if (this.romDiskVolume) {
+          for (const e of this.romDiskVolume.entries) {
+            if (!seen.has(e.name.toUpperCase()) && this.matchFcbWildcard(name8, ext3, e.name)) {
+              matches.push({ name: e.name, bytes: new Uint8Array(e.fileSize) });
+              seen.add(e.name.toUpperCase());
+            }
           }
         }
         this.bdosSearchMatches = matches;
@@ -6190,39 +7259,101 @@ export class BasicInterpreter {
     if (slot === 0) {
       // MSX BASIC ROM (Slot 0, &H4000..&H7FFF) common entry points
       switch (a16) {
-        case 0x406f: // MAIN / BASIC warm start
+        case 0x406f: // MAIN / ERROR / BASIC warm start
         case 0x409b: // READY / return to BASIC prompt
           return 'return_to_host';
-        case 0x4601: { // SYNCHR: compare (HL) with inline byte at (SP), advance both
-          const retAddr = cpu.pop16();
-          const expected = cpu.read8(retAddr);
-          cpu.push16((retAddr + 1) & 0xffff);
-          const cur = cpu.read8(cpu.hl);
-          cpu.hl = (cpu.hl + 1) & 0xffff;
-          cpu.a = cur;
-          if (cur === expected) cpu.f |= FLAG_Z;
-          else cpu.f &= ~FLAG_Z;
+        case 0x4601: { // NEWSTT: execute tokenized BASIC statement pointed to by HL
+          // Switch Page 1 to Slot 0 (Main/BASIC ROM) as real MSX CALSLT->NEWSTT does
+          this.primarySlotReg = this.primarySlotReg & ~0x0c;
+          let ch = cpu.read8(cpu.hl);
+          if (ch === 0x3a) {
+            // Leading ':' statement separator -> advance via CHRGTR
+            this.execChrgtr(cpu);
+            ch = cpu.a;
+          } else {
+            let hl = cpu.hl & 0xffff;
+            for (let i = 0; i < 64 && ch === 0x20; i++) {
+              hl = (hl + 1) & 0xffff;
+              ch = cpu.read8(hl);
+            }
+            cpu.hl = hl;
+            cpu.a = ch;
+            cpu.f &= ~(FLAG_Z | FLAG_C);
+            if (ch === 0x00 || ch === 0x3a) cpu.f |= FLAG_Z;
+            if (ch >= 0x30 && ch <= 0x39) cpu.f |= FLAG_C;
+          }
+          if (ch === 0x00) {
+            return 'return_to_host';
+          }
+          // Record current statement pointer in OLDTXT (&HF6C0..&HF6C1)
+          this.ram[0xf6c0] = cpu.hl & 0xff;
+          this.ram[0xf6c1] = (cpu.hl >> 8) & 0xff;
+          // Authentic MSX NEWSTT pushes NEWSTT (&H4601) as the statement return address before GONE (&H466C),
+          // so H.GONE handlers that consume a statement via POP+RET resume cleanly at NEWSTT.
+          cpu.push16(0x4601);
+          // Invoke H.GONE (&HFF43) if installed by a Disk-ROM / MegaROM; RET continues at GONE (&H466C)
+          const hGoneOp = this.ram[0xff43];
+          if (hGoneOp !== 0xc9 && hGoneOp !== 0x00) {
+            cpu.push16(0x466c);
+            cpu.push16(0xff43);
+            return 'handled';
+          }
+          return this.dispatchBasicRomGone(cpu);
+        }
+        case 0x466c: // GONE (post-H.GONE): dispatch tokenized BASIC statement in A at HL
+          return this.dispatchBasicRomGone(cpu);
+        case 0x4666: { // CHRGTR: advance HL skipping spaces -> A = byte, Z if 0/':', C if '0'..'9'
+          this.execChrgtr(cpu);
           return 'handled';
         }
-        case 0x4666: { // CHRGTR: advance HL skipping spaces -> A = byte, Z if 0/':', C if '0'..'9'
+        case 0x4c64: { // FRMEVL: evaluate expression at HL -> VALTYP (&HF663), DAC+2 (&HF7F8)
+          this.execBasicRomFrmevl(cpu);
+          return 'handled';
+        }
+        case 0x521c: { // GETBYT: evaluate 8-bit integer expression at HL -> A = E = byte
+          const val = this.parseBasicRomNumberAt(cpu) & 0xff;
+          cpu.a = val;
+          cpu.e = val;
+          return 'handled';
+        }
+        case 0x542f: { // FRMQNT: evaluate 16-bit integer expression at HL -> DE = word
+          const val = this.parseBasicRomNumberAt(cpu) & 0xffff;
+          cpu.de = val;
+          this.ram[0xf663] = 2;
+          this.ram[0xf7f8] = val & 0xff;
+          this.ram[0xf7f9] = (val >> 8) & 0xff;
+          return 'handled';
+        }
+        case 0x558c: { // SYNCHR (BASIC ROM): compare (HL) with A, then advance via CHRGTR
+          const expected = cpu.a & 0xff;
+          const cur = cpu.read8(cpu.hl);
+          if (cur === expected) {
+            this.execChrgtr(cpu);
+          } else {
+            cpu.f &= ~FLAG_Z;
+          }
+          return 'handled';
+        }
+        case 0x668e: { // STROUT: print null-terminated string at HL
           let hl = cpu.hl & 0xffff;
-          let ch = 0x20;
-          for (let i = 0; i < 64; i++) {
+          for (let i = 0; i < 256; i++) {
+            const b = cpu.read8(hl);
             hl = (hl + 1) & 0xffff;
-            ch = cpu.read8(hl);
-            if (ch !== 0x20) break;
+            if (b === 0x00) break;
+            this.display.putCharCode(b);
           }
           cpu.hl = hl;
-          cpu.a = ch;
-          cpu.f &= ~(FLAG_Z | FLAG_C);
-          if (ch === 0x00 || ch === 0x3a) cpu.f |= FLAG_Z;
-          if (ch >= 0x30 && ch <= 0x39) cpu.f |= FLAG_C;
           return 'handled';
         }
-        case 0x521c: // GETBYT: evaluate byte expression
-          cpu.e = 0;
-          cpu.a = 0;
+        case 0x67d0: { // FRESTR: return HL = 3-byte string descriptor address from DAC+2 (&HF7F8)
+          cpu.hl = (this.ram[0xf7f8] | (this.ram[0xf7f9] << 8)) & 0xffff;
           return 'handled';
+        }
+        case 0x7328: { // CRDO: output CR+LF
+          this.display.putCharCode(0x0d);
+          this.display.putCharCode(0x0a);
+          return 'handled';
+        }
       }
     }
     this.debugLog.warn('BIOS', `未実装 Page1 ROM 呼出: ${hex16(a16)} (Slot ${slot})`, {
@@ -6232,6 +7363,281 @@ export class BasicInterpreter {
       dedupeKey: `page1-rom-unhandled|${slot}|${a16}`,
     });
     return 'unhandled';
+  }
+
+  private execChrgtr(cpu: Z80Cpu): void {
+    let hl = cpu.hl & 0xffff;
+    let ch = 0x20;
+    for (let i = 0; i < 64; i++) {
+      hl = (hl + 1) & 0xffff;
+      ch = cpu.read8(hl);
+      if (ch !== 0x20) break;
+    }
+    cpu.hl = hl;
+    cpu.a = ch;
+    cpu.f &= ~(FLAG_Z | FLAG_C);
+    if (ch === 0x00 || ch === 0x3a) cpu.f |= FLAG_Z;
+    if (ch >= 0x30 && ch <= 0x39) cpu.f |= FLAG_C;
+  }
+
+  private dispatchBasicRomGone(cpu: Z80Cpu): 'handled' | 'return_to_host' {
+    const tok = cpu.a & 0xff;
+    if (tok === 0x00) {
+      return 'return_to_host';
+    }
+    if (tok === 0x3a) {
+      return 'handled';
+    }
+    // CLEAR (0x92): execute in-place and return to NEWSTT (&H4601) so subsequent statements
+    // (such as `:RUN`) still pass through H.GONE (&HFF43) without overwriting TXTTAB RAM.
+    if (tok === 0x92) {
+      this.execChrgtr(cpu);
+      let stringSpace = 200;
+      let highMem: number | null = null;
+      const firstCh = cpu.a & 0xff;
+      if (firstCh !== 0x00 && firstCh !== 0x3a && firstCh !== 0x2c) {
+        stringSpace = this.parseBasicRomNumberAt(cpu);
+      }
+      if ((cpu.a & 0xff) === 0x2c) {
+        this.execChrgtr(cpu);
+        const afterComma = cpu.a & 0xff;
+        if (afterComma !== 0x00 && afterComma !== 0x3a) {
+          highMem = this.parseBasicRomNumberAt(cpu) & 0xffff;
+        }
+      }
+      this.applyBasicClear(stringSpace, highMem);
+      this.debugLog.info(
+        'BASIC',
+        `NEWSTT (&H4601) CLEAR ${stringSpace}${highMem !== null ? `,${hex16(highMem)}` : ''} を実行`,
+        {
+          pc: 0x466c,
+          step: cpu.stepCount,
+          detail: `next HL=${hex16(cpu.hl)} A=${hex8(cpu.a)}`,
+        }
+      );
+      if (this.ram[0xfed0] !== 0xc9 && this.ram[0xfed0] !== 0x00) {
+        cpu.push16(0xfed0);
+      }
+      return 'handled';
+    }
+    // RUN (0x8A): bare RUN or RUN <lineNum> starts the tokenized BASIC program at TXTTAB (&HF676)
+    if (tok === 0x8a) {
+      const runTokHl = cpu.hl & 0xffff;
+      this.execChrgtr(cpu);
+      const nextCh = cpu.a & 0xff;
+      const isBareRun = nextCh === 0x00 || nextCh === 0x3a;
+      const isLineNumRun =
+        (nextCh >= 0x0b && nextCh <= 0x1a) ||
+        nextCh === 0x1c ||
+        (nextCh >= 0x30 && nextCh <= 0x39);
+      if (isBareRun || isLineNumRun) {
+        const startLine = isBareRun ? null : this.parseBasicRomNumberAt(cpu);
+        this.pendingNewsttRunRam = { startLine };
+        this.debugLog.info(
+          'BASIC',
+          `NEWSTT (&H4601) RUN を検出${startLine !== null ? ` (開始行 ${startLine})` : ''}`,
+          {
+            pc: 0x466c,
+            step: cpu.stepCount,
+            detail: `TXTTAB=${hex16(this.ram[0xf676] | (this.ram[0xf677] << 8))}`,
+          }
+        );
+        if (this.ram[0xfecb] !== 0xc9 && this.ram[0xfecb] !== 0x00) {
+          cpu.push16(0x409b);
+          cpu.push16(0xfecb);
+          return 'handled';
+        }
+        return 'return_to_host';
+      }
+      // RUN "filename"[,R] -> restore HL and fall through to host detokenizer
+      cpu.hl = runTokHl;
+    }
+    // BLOAD (0xCF) -> H.BINL (&HFE76)
+    if (tok === 0xcf && this.ram[0xfe76] !== 0xc9 && this.ram[0xfe76] !== 0x00) {
+      this.execChrgtr(cpu);
+      cpu.push16(0xfe76);
+      return 'handled';
+    }
+    // BSAVE (0xD0) -> H.BINS (&HFE71)
+    if (tok === 0xd0 && this.ram[0xfe71] !== 0xc9 && this.ram[0xfe71] !== 0x00) {
+      this.execChrgtr(cpu);
+      cpu.push16(0xfe71);
+      return 'handled';
+    }
+    // FILES (0xB7) -> H.FILE (&HFE7B)
+    if (tok === 0xb7 && this.ram[0xfe7b] !== 0xc9 && this.ram[0xfe7b] !== 0x00) {
+      this.execChrgtr(cpu);
+      cpu.push16(0xfe7b);
+      return 'handled';
+    }
+    // CALL (0xCA) -> cartridge ROM STMT (&H4004)
+    if (tok === 0xca && this.cartRomStmtAddr >= 0x4010 && this.cartRomStmtAddr < 0xc000) {
+      this.execChrgtr(cpu);
+      this.ram.fill(0, 0xfd89, 0xfd99);
+      let hl = cpu.hl & 0xffff;
+      let len = 0;
+      while (len < 15) {
+        const b = cpu.read8(hl);
+        const isIdent =
+          (b >= 0x41 && b <= 0x5a) ||
+          (b >= 0x61 && b <= 0x7a) ||
+          (b >= 0x30 && b <= 0x39) ||
+          b === 0x5f ||
+          b === 0x24 ||
+          b === 0x25 ||
+          b === 0x23 ||
+          b === 0x21;
+        if (!isIdent) break;
+        this.ram[0xfd89 + len] = b >= 0x61 && b <= 0x7a ? b - 32 : b;
+        len++;
+        hl = (hl + 1) & 0xffff;
+      }
+      let ch = cpu.read8(hl);
+      for (let i = 0; i < 64 && ch === 0x20; i++) {
+        hl = (hl + 1) & 0xffff;
+        ch = cpu.read8(hl);
+      }
+      cpu.hl = hl;
+      cpu.a = ch;
+      cpu.f &= ~(FLAG_Z | FLAG_C);
+      if (ch === 0x00 || ch === 0x3a) cpu.f |= FLAG_Z;
+      if (ch >= 0x30 && ch <= 0x39) cpu.f |= FLAG_C;
+      this.dispatchInterSlotCall(this.cartRomStmtAddr, 0x02, cpu, 'CALSLT');
+      return 'handled';
+    }
+
+    // Fallback: detokenize remaining tokenized BASIC line at HL and hand off to BASIC host
+    const buf = new Uint8Array(256);
+    const hl = cpu.hl & 0xffff;
+    const copied = copyTokenizedBasicLineBody(
+      (a) => cpu.read8(a & 0xffff),
+      hl,
+      hl + 255,
+      buf,
+      0,
+      255
+    );
+    const len = copied.terminated ? Math.max(0, copied.bytesWritten - 1) : copied.bytesWritten;
+    const stmtText = detokenizeMsxBasicLine(buf.subarray(0, len));
+    if (stmtText) {
+      this.pendingNewsttCommand = stmtText;
+      this.debugLog.info('BASIC', `NEWSTT (&H4601) トークン文を検出: ${stmtText}`, {
+        pc: 0x4601,
+        step: cpu.stepCount,
+        detail: `HL=${hex16(cpu.hl)} A=${hex8(tok)} len=${len}`,
+      });
+    }
+    return 'return_to_host';
+  }
+
+  private execBasicRomFrmevl(cpu: Z80Cpu): void {
+    let hl = cpu.hl & 0xffff;
+    let ch = cpu.read8(hl);
+    for (let i = 0; i < 64 && ch === 0x20; i++) {
+      hl = (hl + 1) & 0xffff;
+      ch = cpu.read8(hl);
+    }
+    cpu.hl = hl;
+    if (ch === 0x22) {
+      // String literal "..." -> build 3-byte descriptor at TEMPST (&HF67A)
+      const strStart = (hl + 1) & 0xffff;
+      let scan = strStart;
+      let len = 0;
+      while (len < 255) {
+        const b = cpu.read8(scan);
+        if (b === 0x22 || b === 0x00) break;
+        len++;
+        scan = (scan + 1) & 0xffff;
+      }
+      if (cpu.read8(scan) === 0x22) {
+        scan = (scan + 1) & 0xffff;
+      }
+      let nextCh = cpu.read8(scan);
+      for (let i = 0; i < 64 && nextCh === 0x20; i++) {
+        scan = (scan + 1) & 0xffff;
+        nextCh = cpu.read8(scan);
+      }
+      this.ram[0xf67a] = len & 0xff;
+      this.ram[0xf67b] = strStart & 0xff;
+      this.ram[0xf67c] = (strStart >> 8) & 0xff;
+      this.ram[0xf663] = 3; // VALTYP = string
+      this.ram[0xf7f8] = 0x7a;
+      this.ram[0xf7f9] = 0xf6;
+      cpu.hl = scan;
+      cpu.de = 0xf67a;
+      cpu.a = nextCh;
+      cpu.f &= ~(FLAG_Z | FLAG_C);
+      if (nextCh === 0x00 || nextCh === 0x3a) cpu.f |= FLAG_Z;
+      if (nextCh >= 0x30 && nextCh <= 0x39) cpu.f |= FLAG_C;
+      return;
+    }
+    const val = this.parseBasicRomNumberAt(cpu) & 0xffff;
+    this.ram[0xf663] = 2; // VALTYP = integer
+    this.ram[0xf7f8] = val & 0xff;
+    this.ram[0xf7f9] = (val >> 8) & 0xff;
+    cpu.de = val;
+  }
+
+  private parseBasicRomNumberAt(cpu: Z80Cpu): number {
+    let hl = cpu.hl & 0xffff;
+    let ch = cpu.read8(hl);
+    for (let i = 0; i < 64 && ch === 0x20; i++) {
+      hl = (hl + 1) & 0xffff;
+      ch = cpu.read8(hl);
+    }
+    let val = 0;
+    if (ch === 0x0b || ch === 0x0c || ch === 0x0d || ch === 0x0e || ch === 0x1c) {
+      val = cpu.read8((hl + 1) & 0xffff) | (cpu.read8((hl + 2) & 0xffff) << 8);
+      hl = (hl + 3) & 0xffff;
+    } else if (ch === 0x0f) {
+      val = cpu.read8((hl + 1) & 0xffff);
+      hl = (hl + 2) & 0xffff;
+    } else if (ch >= 0x11 && ch <= 0x1a) {
+      val = ch - 0x11;
+      hl = (hl + 1) & 0xffff;
+    } else if (ch === 0x26) {
+      const pfx = cpu.read8((hl + 1) & 0xffff);
+      if (pfx === 0x48 || pfx === 0x68) {
+        hl = (hl + 2) & 0xffff;
+        ch = cpu.read8(hl);
+        while (
+          (ch >= 0x30 && ch <= 0x39) ||
+          (ch >= 0x41 && ch <= 0x46) ||
+          (ch >= 0x61 && ch <= 0x66)
+        ) {
+          const digit =
+            ch <= 0x39 ? ch - 0x30 : ch <= 0x46 ? ch - 0x41 + 10 : ch - 0x61 + 10;
+          val = ((val << 4) | digit) & 0xffff;
+          hl = (hl + 1) & 0xffff;
+          ch = cpu.read8(hl);
+        }
+      } else if (pfx === 0x4f || pfx === 0x6f) {
+        hl = (hl + 2) & 0xffff;
+        ch = cpu.read8(hl);
+        while (ch >= 0x30 && ch <= 0x37) {
+          val = ((val << 3) | (ch - 0x30)) & 0xffff;
+          hl = (hl + 1) & 0xffff;
+          ch = cpu.read8(hl);
+        }
+      }
+    } else if (ch >= 0x30 && ch <= 0x39) {
+      while (ch >= 0x30 && ch <= 0x39) {
+        val = (val * 10 + (ch - 0x30)) & 0xffff;
+        hl = (hl + 1) & 0xffff;
+        ch = cpu.read8(hl);
+      }
+    }
+    let nextCh = cpu.read8(hl);
+    for (let i = 0; i < 64 && nextCh === 0x20; i++) {
+      hl = (hl + 1) & 0xffff;
+      nextCh = cpu.read8(hl);
+    }
+    cpu.hl = hl;
+    cpu.a = nextCh;
+    cpu.f &= ~(FLAG_Z | FLAG_C);
+    if (nextCh === 0x00 || nextCh === 0x3a) cpu.f |= FLAG_Z;
+    if (nextCh >= 0x30 && nextCh <= 0x39) cpu.f |= FLAG_C;
+    return val;
   }
 
   private handleSystemCall(
@@ -6426,6 +7832,22 @@ export class BasicInterpreter {
 
   private execBiosCall(a16: number, cpu: Z80Cpu): boolean | 'wait' {
     switch (a16) {
+      case 0x0008: { // SYNCHR (RST 08H): compare (HL) with inline byte at (SP), advance via CHRGTR
+        const retAddr = cpu.pop16();
+        const expected = cpu.read8(retAddr);
+        cpu.push16((retAddr + 1) & 0xffff);
+        const cur = cpu.read8(cpu.hl);
+        if (cur === expected) {
+          this.execChrgtr(cpu);
+        } else {
+          cpu.a = cur;
+          cpu.f &= ~FLAG_Z;
+        }
+        return true;
+      }
+      case 0x0010: // CHRGTR (RST 10H): advance HL skipping spaces
+        this.execChrgtr(cpu);
+        return true;
       case 0x000c: { // RDSLT: A = slot, HL = addr -> A = byte
         const target = cpu.hl & 0xffff;
         const primary = cpu.a & 0x03;
@@ -6438,10 +7860,12 @@ export class BasicInterpreter {
         if (target < 0x4000) {
           if (primary === 3) {
             cpu.a = this.readMapperSegment(this.mapperRegs[0], target);
-          } else if (primary === 0 || cpu.a === this.ram[0xfaf8]) {
+          } else if (primary === 0) {
             cpu.a = this.readBiosRomByte(target);
+          } else if (primary === 1 || cpu.a === this.ram[0xfaf8]) {
+            cpu.a = this.readSubRomByte(target);
           } else if (primary === 2 && this.isCartRomAddr(target)) {
-            cpu.a = this.cartRom![target];
+            cpu.a = this.readCartRomByte(target);
           } else {
             cpu.a = 0xff;
           }
@@ -6453,7 +7877,7 @@ export class BasicInterpreter {
           } else if (primary === 1) {
             cpu.a = this.readMusicRomByte(target);
           } else if (primary === 2) {
-            cpu.a = this.isCartRomAddr(target) ? this.cartRom![target] : this.readDiskRomByte(target);
+            cpu.a = this.isCartRomAddr(target) ? this.readCartRomByte(target) : this.readDiskRomByte(target);
           } else {
             cpu.a = 0xff;
           }
@@ -6462,10 +7886,10 @@ export class BasicInterpreter {
             primary === 3
               ? this.readMapperSegment(this.mapperRegs[2], target - 0x8000)
               : primary === 2 && this.isCartRomAddr(target)
-                ? this.cartRom![target]
+                ? this.readCartRomByte(target)
                 : 0xff;
         } else {
-          cpu.a = this.readMapperSegment(this.mapperRegs[3], target - 0xc000);
+          cpu.a = primary === 3 ? this.readMapperSegment(this.mapperRegs[3], target - 0xc000) : 0xff;
         }
         return true;
       }
@@ -6486,12 +7910,16 @@ export class BasicInterpreter {
             this.writeMapperSegment(this.mapperRegs[1], target - 0x4000, cpu.e & 0xff);
           } else if (primary === 1 && target === 0x7ff6) {
             this.opllControlReg = cpu.e & 0xff;
+          } else if (primary === 2 && this.megaRom) {
+            this.megaRom.write(target, cpu.e & 0xff);
           }
         } else if (target < 0xc000) {
           if (primary === 3) {
             this.writeMapperSegment(this.mapperRegs[2], target - 0x8000, cpu.e & 0xff);
+          } else if (primary === 2 && this.megaRom) {
+            this.megaRom.write(target, cpu.e & 0xff);
           }
-        } else {
+        } else if (primary === 3) {
           this.writeMapperSegment(this.mapperRegs[3], target - 0xc000, cpu.e & 0xff);
         }
         return true;
@@ -6995,8 +8423,31 @@ export class BasicInterpreter {
         cpu.a = this.readKeyMatrixRow(cpu.a);
         cpu.extraBiosSteps += 40;
         return true;
+      case 0x0144: { // PHYDIO: jump to H.PHYD (&HFFA7) when installed, else not ready (CF=1)
+        const op = this.ram[0xffa7];
+        if (op !== 0xc9 && op !== 0x00) {
+          cpu.push16(0xffa7);
+          return true;
+        }
+        cpu.f |= FLAG_C;
+        cpu.a = 0x02; // Not ready
+        return true;
+      }
+      case 0x0147: { // FORMAT: jump to H.FORM (&HFFAC) when installed, else not ready (CF=1)
+        const op = this.ram[0xffac];
+        if (op !== 0xc9 && op !== 0x00) {
+          cpu.push16(0xffac);
+          return true;
+        }
+        cpu.f |= FLAG_C;
+        cpu.a = 0x02; // Not ready
+        return true;
+      }
       case 0x0156: // KILBUF: clear keyboard buffer
         this.inkeyQueue = [];
+        return true;
+      case 0x0159: // CALBAS: call BASIC ROM routine at IX
+        this.dispatchInterSlotCall(cpu.ix & 0xffff, 0x00, cpu, 'CALSLT');
         return true;
       case 0x015c: { // SUBROM: call Sub-ROM routine at IX, then POP IX (caller pushes IX before CALL &H015C)
         this.dispatchInterSlotCall(cpu.ix & 0xffff, this.ram[0xfaf8] || 0x01, cpu, 'CALSLT');
@@ -7007,6 +8458,12 @@ export class BasicInterpreter {
       }
       case 0x015f: // EXTROM: call Sub-ROM routine at IX (preserves stack)
         this.dispatchInterSlotCall(cpu.ix & 0xffff, this.ram[0xfaf8] || 0x01, cpu, 'CALSLT');
+        return true;
+      case 0x0180: // CHGCPU: MSX turboR CPU mode (0=Z80, 1=R800 ROM, 2=R800 DRAM)
+        this.cpuMode = Math.min(2, cpu.a & 0x03);
+        return true;
+      case 0x0183: // GETCPU: return current CPU mode in A
+        cpu.a = this.cpuMode & 0x03;
         return true;
       default:
         return false;
@@ -7502,6 +8959,94 @@ export class BasicInterpreter {
     }
   }
 
+  /**
+   * Fallback dispatcher for MegaROMs / Disk-ROMs that intercept RUN/LOAD via H.GONE (&HFF43)
+   * without exposing a standard FAT12 filesystem. Writes the tokenized statement into KBUF
+   * (&HF55E) and invokes H.GONE, then starts TXTTAB if the hook loaded a new BASIC program.
+   */
+  private tryDispatchBasicFileViaHGone(
+    token: number,
+    rawFilename: string,
+    hasRunFlag: boolean,
+    startLine: number | null,
+    cmdLabel: string
+  ): boolean {
+    if (this.inHookFileDispatch || this.z80InStepSlice) return false;
+    const hGoneOp = this.ram[0xff43];
+    if (hGoneOp === 0xc9 || hGoneOp === 0x00) return false;
+
+    const bufAddr = 0xf55e;
+    const bytes: number[] = [token & 0xff, 0x22];
+    for (let i = 0; i < rawFilename.length && bytes.length < 240; i++) {
+      bytes.push(rawFilename.charCodeAt(i) & 0xff);
+    }
+    bytes.push(0x22);
+    if (hasRunFlag) {
+      bytes.push(0x2c, 0x52); // ,R
+    }
+    bytes.push(0x00);
+
+    for (let i = 0; i < bytes.length; i++) {
+      this.ram[bufAddr + i] = bytes[i];
+    }
+
+    const txttab = (this.ram[0xf676] | (this.ram[0xf677] << 8)) & 0xffff;
+    const beforeTxttab = new Uint8Array(16);
+    for (let i = 0; i < 16; i++) {
+      beforeTxttab[i] = this.ram[(txttab + i) & 0xffff];
+    }
+
+    const savedSlotReg = this.primarySlotReg;
+    this.primarySlotReg = 0xf0;
+    this.inHookFileDispatch = true;
+    this.debugLog.info('DISK', `H.GONE (&HFF43) へ ${cmdLabel} "${rawFilename}" を転送`, {
+      pc: 0xff43,
+      detail: `HL=${hex16(bufAddr)} TOK=${hex8(token)}`,
+    });
+
+    try {
+      this.runZ80Routine(0xff43, 0, `H.GONE (${cmdLabel})`, 'stmt', undefined, 2, 0, undefined, undefined, {
+        hl: bufAddr,
+        a: token & 0xff,
+        f: 0,
+      });
+    } finally {
+      this.inHookFileDispatch = false;
+      this.primarySlotReg = savedSlotReg;
+    }
+
+    if (this.pendingNewsttRunRam && this.runPendingNewsttRunRam()) {
+      return true;
+    }
+    if (this.pendingNewsttCommand) {
+      const cmd = this.pendingNewsttCommand;
+      // Avoid infinite recursion if H.GONE returned unhandled to GONE for the same command
+      const upperCmd = cmd.trim().toUpperCase();
+      if (!upperCmd.startsWith(`${cmdLabel.split(' ')[0]} "`)) {
+        if (this.runPendingNewsttCommand()) {
+          return true;
+        }
+      } else {
+        this.pendingNewsttCommand = null;
+      }
+    }
+
+    const newTxttab = (this.ram[0xf676] | (this.ram[0xf677] << 8)) & 0xffff;
+    let txttabChanged = newTxttab !== txttab;
+    if (!txttabChanged) {
+      for (let i = 0; i < 16; i++) {
+        if (this.ram[(newTxttab + i) & 0xffff] !== beforeTxttab[i]) {
+          txttabChanged = true;
+          break;
+        }
+      }
+    }
+    if (txttabChanged && this.runBasicProgramFromTxttab(startLine, `H.GONE ${cmdLabel}`)) {
+      return true;
+    }
+    return false;
+  }
+
   private loadChainedBasicProgram(
     rawFilename: string,
     autoRun: boolean,
@@ -7524,6 +9069,11 @@ export class BasicInterpreter {
     const normalizedName = normalizeBinFilename(targetRaw) || targetRaw.trim().toUpperCase();
     const resolved = this.resolveVirtualTextFile(targetRaw, ['.BAS', '.LDR', '.TXT']);
     if (!resolved) {
+      const tok = cmdLabel.startsWith('LOAD') ? 0xb5 : 0x8a;
+      const hasR = Boolean(opts?.preserveOpenFiles || (cmdLabel === 'LOAD ,R'));
+      if (this.tryDispatchBasicFileViaHGone(tok, rawFilename, hasR, opts?.startLine ?? null, cmdLabel)) {
+        return true;
+      }
       this.debugLog.error(
         'DISK',
         `${cmdLabel} "${rawFilename}" 失敗: 仮想ディスクに "${normalizedName}" が見つかりません`
@@ -7606,6 +9156,14 @@ export class BasicInterpreter {
     this.flushOneShotInputTaps();
     this.inkeyQueue = [];
     if (!trimmed) {
+      if (this.isDirectNewsttProgram) {
+        if (this.runBasicProgramFromTxttab(null, 'RUN')) {
+          return true;
+        }
+        this.isDirectNewsttProgram = false;
+        this.finishProgram();
+        return true;
+      }
       this.audio.resetMmlState();
       this.resetRuntimeState(true);
       this.pcLine = 0;
@@ -7624,12 +9182,28 @@ export class BasicInterpreter {
           preserveOpenFiles,
         });
       }
+      if (this.isDirectNewsttProgram) {
+        if (this.runBasicProgramFromTxttab(Math.floor(val), 'RUN')) {
+          return true;
+        }
+        this.isDirectNewsttProgram = false;
+        this.finishProgram();
+        return true;
+      }
       this.audio.resetMmlState();
       this.resetRuntimeState(true);
       this.jumpToLine(Math.floor(val));
       return true;
     }
 
+    if (this.isDirectNewsttProgram) {
+      if (this.runBasicProgramFromTxttab(null, 'RUN')) {
+        return true;
+      }
+      this.isDirectNewsttProgram = false;
+      this.finishProgram();
+      return true;
+    }
     this.audio.resetMmlState();
     this.resetRuntimeState(true);
     this.pcLine = 0;
@@ -7878,8 +9452,9 @@ export class BasicInterpreter {
       const rawPat = String(this.evalExpr(trimmed));
       pattern = normalizeBinFilename(rawPat);
     }
+    const romNames = this.listRomDiskFilenames();
     let names = Array.from(
-      new Set([...this.virtualFiles.keys(), ...this.binFiles.keys()])
+      new Set([...this.virtualFiles.keys(), ...this.binFiles.keys(), ...romNames])
     ).sort();
 
     if (pattern && pattern !== '*' && pattern !== '*.*') {
@@ -7889,6 +9464,31 @@ export class BasicInterpreter {
         .replace(/\?/g, '.');
       const re = new RegExp(`^${escaped}$`, 'i');
       names = names.filter((n) => re.test(n));
+    }
+
+    if (names.length === 0 && romNames.length === 0 && this.ram[0xfe7b] !== 0xc9 && this.ram[0xfe7b] !== 0x00) {
+      const bufAddr = 0xf55e;
+      const argStr = pattern ? `"${pattern}"` : '';
+      for (let i = 0; i < argStr.length && i < 240; i++) {
+        this.ram[bufAddr + i] = argStr.charCodeAt(i) & 0xff;
+      }
+      this.ram[bufAddr + Math.min(argStr.length, 240)] = 0x00;
+      const savedSlotReg = this.primarySlotReg;
+      this.primarySlotReg = 0xf0;
+      this.debugLog.info('DISK', `H.FILE (&HFE7B) へ FILES ${argStr} を転送`, {
+        pc: 0xfe7b,
+        detail: `HL=${hex16(bufAddr)}`,
+      });
+      try {
+        this.runZ80Routine(0xfe7b, 0, 'H.FILE (FILES)', 'stmt', undefined, 2, 0, undefined, undefined, {
+          hl: bufAddr,
+          a: this.ram[bufAddr],
+          f: this.ram[bufAddr] === 0 ? FLAG_Z : 0,
+        });
+      } finally {
+        this.primarySlotReg = savedSlotReg;
+      }
+      return;
     }
 
     this.debugLog.info(
@@ -10883,7 +12483,14 @@ export class BasicInterpreter {
       cartRomName: this.cartRomName,
       cartRomStartAddr: this.cartRomStartAddr,
       cartRomEndAddr: this.cartRomEndAddr,
-      cartRomB64: this.cartRom ? uint8ToBase64(this.cartRom) : null,
+      cartRomB64: this.megaRom
+        ? uint8ToBase64(this.megaRom.romBytes)
+        : this.cartRom
+          ? uint8ToBase64(this.cartRom)
+          : null,
+      megaRomMapperType: this.megaRom ? this.megaRom.mapperType : null,
+      megaRomBanks: this.megaRom ? this.megaRom.getBanks() : undefined,
+      megaRomSccEnabled: this.megaRom ? this.megaRom.isSccEnabled() : undefined,
       comProgramRunning: this.comProgramRunning,
       cpu: this.z80.exportState(),
       activeZ80Label: this.activeZ80Task?.callerLabel ?? null,
@@ -10921,7 +12528,18 @@ export class BasicInterpreter {
     this.cartRomName = snap.cartRomName ?? null;
     this.cartRomStartAddr = (snap.cartRomStartAddr ?? 0x4000) & 0xffff;
     this.cartRomEndAddr = (snap.cartRomEndAddr ?? 0x7fff) & 0xffff;
-    this.cartRom = snap.cartRomB64 ? base64ToUint8(snap.cartRomB64) : null;
+    if (snap.megaRomMapperType && snap.cartRomB64) {
+      const romBytes = base64ToUint8(snap.cartRomB64);
+      this.megaRom = new MegaRomMapper(romBytes, snap.megaRomMapperType);
+      if (Array.isArray(snap.megaRomBanks)) {
+        this.megaRom.setBanks(snap.megaRomBanks, Boolean(snap.megaRomSccEnabled));
+      }
+      this.cartRom = null;
+    } else {
+      this.megaRom = null;
+      this.cartRom = snap.cartRomB64 ? base64ToUint8(snap.cartRomB64) : null;
+    }
+    this.clearRomDiskMount();
     this.comProgramRunning = Boolean(snap.comProgramRunning);
 
     if (snap.cpu) {

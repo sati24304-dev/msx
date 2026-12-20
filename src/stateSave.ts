@@ -71,6 +71,9 @@ export interface InterpreterStateSnapshot {
   cartRomStartAddr: number;
   cartRomEndAddr: number;
   cartRomB64: string | null;
+  megaRomMapperType?: 'ascii8' | 'ascii16' | 'konami' | 'konami_scc' | null;
+  megaRomBanks?: number[];
+  megaRomSccEnabled?: boolean;
   comProgramRunning: boolean;
   cpu: Z80CpuStateSnapshot;
   activeZ80Label: string | null;
