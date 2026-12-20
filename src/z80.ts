@@ -36,7 +36,7 @@ export interface Z80Bus {
    * - 'unhandled': unimplemented ROM call, pop return address (or terminate if stack empty)
    * - 'pass': execute Z80 instruction at PC normally
    */
-  handleSystemCall?(addr: number, cpu: Z80Cpu): 'handled' | 'unhandled' | 'return_to_host' | 'pass';
+  handleSystemCall?(addr: number, cpu: Z80Cpu): 'handled' | 'unhandled' | 'return_to_host' | 'wait' | 'pass';
   /** Optional debug hook fired when an unimplemented/unknown Z80 opcode is encountered. */
   onUnknownOpcode?(pc: number, bytes: number[], step: number, cpu: Z80Cpu): void;
   /** Optional debug hook fired when PC enters the BIOS region (< 0x4000) without a handler. */
@@ -165,6 +165,42 @@ export class Z80Cpu {
     this.nopSlideCount = 0;
     this.recentIdx = 0;
     this.recentCount = 0;
+  }
+
+  public exportState() {
+    return {
+      a: this.a, f: this.f, b: this.b, c: this.c, d: this.d, e: this.e, h: this.h, l: this.l,
+      a_: this.a_, f_: this.f_, b_: this.b_, c_: this.c_, d_: this.d_, e_: this.e_, h_: this.h_, l_: this.l_,
+      ix: this.ix, iy: this.iy, sp: this.sp, pc: this.pc,
+      i: this.i, r: this.r, iff1: this.iff1, iff2: this.iff2, im: this.im, halted: this.halted,
+    };
+  }
+
+  public importState(s: {
+    a: number; f: number; b: number; c: number; d: number; e: number; h: number; l: number;
+    a_: number; f_: number; b_: number; c_: number; d_: number; e_: number; h_: number; l_: number;
+    ix: number; iy: number; sp: number; pc: number;
+    i: number; r: number; iff1: boolean; iff2: boolean; im: number; halted: boolean;
+  }): void {
+    this.a = s.a & 0xff; this.f = s.f & 0xff;
+    this.b = s.b & 0xff; this.c = s.c & 0xff;
+    this.d = s.d & 0xff; this.e = s.e & 0xff;
+    this.h = s.h & 0xff; this.l = s.l & 0xff;
+    this.a_ = s.a_ & 0xff; this.f_ = s.f_ & 0xff;
+    this.b_ = s.b_ & 0xff; this.c_ = s.c_ & 0xff;
+    this.d_ = s.d_ & 0xff; this.e_ = s.e_ & 0xff;
+    this.h_ = s.h_ & 0xff; this.l_ = s.l_ & 0xff;
+    this.ix = s.ix & 0xffff; this.iy = s.iy & 0xffff;
+    this.sp = s.sp & 0xffff; this.pc = s.pc & 0xffff;
+    this.i = s.i & 0xff; this.r = s.r & 0xff;
+    this.iff1 = Boolean(s.iff1); this.iff2 = Boolean(s.iff2);
+    this.eiDelay = false;
+    this.im = s.im & 0x03;
+    this.halted = Boolean(s.halted);
+    this.inInterruptHook = false;
+    this.consecutiveNops = 0;
+    this.nopSlideCount = 0;
+    this.entrySp = this.sp;
   }
 
   public getRecentTrace(maxEntries = 4): Array<{ pc: number; bytes: number[] }> {
@@ -362,6 +398,9 @@ export class Z80Cpu {
           sliceSteps += cost;
           this.stepCount += cost;
           continue;
+        }
+        if (sysRes === 'wait') {
+          return { steps: sliceSteps, status: 'vsync_halt' };
         }
         if (sysRes === 'return_to_host') {
           this.pc = CALL_RETURN_SENTINEL;

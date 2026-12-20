@@ -1,5 +1,10 @@
 import { MSX_COLORS } from './commands';
 import { HqCurveScaler } from './hqScaler';
+import {
+  base64ToUint8,
+  uint8ToBase64,
+  type DisplayStateSnapshot,
+} from './stateSave';
 
 export const MSX_WIDTH = 256;
 export const MSX_HEIGHT = 192;
@@ -946,8 +951,8 @@ export class MsxDisplay {
         this.vram[0x1000 + code * 8 + r] = b;
       }
     }
-    // Initialize color tables to (fgColor << 4) | 0 (transparent background)
-    const defaultAttr = ((this.fgColor & 0x0f) << 4) | 0x00;
+    // Initialize color tables to (fgColor << 4) | bgColor (matching MSX BIOS INIT32)
+    const defaultAttr = ((this.fgColor & 0x0f) << 4) | (this.bgColor & 0x0f);
     this.vram.fill(defaultAttr, 0x2000, 0x3800);
     // Initialize name table to spaces (0x20)
     this.vram.fill(0x20, 0x1800, 0x1b00);
@@ -1778,6 +1783,10 @@ export class MsxDisplay {
     return this.vramCustomized;
   }
 
+  public isVramExtendedColor(): boolean {
+    return this.vramExtendedColor;
+  }
+
   public resetDefaultWidths(): void {
     this.linl32 = 29;
     this.linl40 = 40;
@@ -2016,6 +2025,8 @@ export class MsxDisplay {
     this.vdpRegs[6] = 0x07;
     this.vdpRegs[10] = 0x00;
     this.vdpRegs[11] = 0x00;
+    this.vdpRegs[14] = 0x00;
+    this.vdpLatch = false;
     this.vdpPaletteLatch = false;
     this.vdpPaletteFirstByte = 0;
     if (m === 2) {
@@ -2639,11 +2650,14 @@ export class MsxDisplay {
     if (bd !== undefined && Number.isFinite(bd)) {
       this.bdColor = this.normalizeColorCode(bd);
     }
-    this.vdpRegs[7] = ((this.fgColor & 0x0f) << 4) | (this.bdColor & 0x0f);
-    if (this.screenMode === 1) {
+    const r7Low = this.screenMode === 0 ? this.bgColor & 0x0f : this.bdColor & 0x0f;
+    this.vdpRegs[7] = ((this.fgColor & 0x0f) << 4) | r7Low;
+    const isExtendedGfx =
+      this.vramExtendedColor || ((this.vdpRegs[0] & 0x06) !== 0 && (this.vdpRegs[1] & 0x18) === 0);
+    if (this.screenMode === 1 && !isExtendedGfx) {
       // On MSX SCREEN 1, COLOR / CHGCLR updates the 32-byte color table (default &H2000-&H201F)
       const attr = ((this.fgColor & 0x0f) << 4) | (this.bgColor & 0x0f);
-      const ctBase = this.vramExtendedColor ? 0x2000 : ((this.vdpRegs[3] & 0xff) * 0x40) & 0x3fff;
+      const ctBase = ((this.vdpRegs[3] & 0xff) * 0x40) & 0x3fff;
       this.vram.fill(attr, ctBase, Math.min(0x4000, ctBase + 0x20));
     } else if (this.screenMode === 0 && !this.vramCustomized) {
       const defaultAttr = ((this.fgColor & 0x0f) << 4) | 0x00;
@@ -2969,7 +2983,6 @@ export class MsxDisplay {
 
   public resetVdpLatch(): void {
     this.vdpLatch = false;
-    this.vdpPaletteLatch = false;
   }
 
   public readVdpData(): number {
@@ -3759,26 +3772,33 @@ export class MsxDisplay {
     }
   }
 
-  public fillVram(addr: number, count: number, val: number): void {
-    const mask = this.getVramAddressMask();
-    const len = Math.max(0, Math.min(mask + 1, Math.floor(count)));
+  public fillVram(addr: number, count: number, val: number, use16KbMask = false): void {
+    const mask = use16KbMask ? 0x3fff : this.getVramAddressMask();
+    const len = Math.max(0, Math.min(0x10000, Math.floor(count)));
     const v = Math.floor(val) & 0xff;
     const raw = Math.floor(addr);
     let a = (raw < 0 ? raw & 0xffff : raw) & mask;
+    this.vdpLatch = false;
     this.vdpRegs[14] = (a >> 14) & 0x07;
     for (let i = 0; i < len; i++) {
       this.vpoke(a, v);
       a = (a + 1) & mask;
     }
     this.vdpAddr = a;
-    this.vdpRegs[14] = (a >> 14) & 0x07;
   }
 
-  public writeVramBlock(vramAddr: number, src: Uint8Array, srcAddr: number, count: number): void {
-    const mask = this.getVramAddressMask();
+  public writeVramBlock(
+    vramAddr: number,
+    src: Uint8Array,
+    srcAddr: number,
+    count: number,
+    use16KbMask = false
+  ): void {
+    const mask = use16KbMask ? 0x3fff : this.getVramAddressMask();
     const len = Math.max(0, Math.min(0x10000, Math.floor(count)));
     const raw = Math.floor(vramAddr);
     let va = (raw < 0 ? raw & 0xffff : raw) & mask;
+    this.vdpLatch = false;
     this.vdpRegs[14] = (va >> 14) & 0x07;
     let sa = Math.floor(srcAddr) & 0xffff;
     for (let i = 0; i < len; i++) {
@@ -3787,14 +3807,20 @@ export class MsxDisplay {
       sa = (sa + 1) & 0xffff;
     }
     this.vdpAddr = va;
-    this.vdpRegs[14] = (va >> 14) & 0x07;
   }
 
-  public readVramBlock(vramAddr: number, dst: Uint8Array, dstAddr: number, count: number): void {
-    const mask = this.getVramAddressMask();
+  public readVramBlock(
+    vramAddr: number,
+    dst: Uint8Array,
+    dstAddr: number,
+    count: number,
+    use16KbMask = false
+  ): void {
+    const mask = use16KbMask ? 0x3fff : this.getVramAddressMask();
     const len = Math.max(0, Math.min(0x10000, Math.floor(count)));
     const raw = Math.floor(vramAddr);
     let va = (raw < 0 ? raw & 0xffff : raw) & mask;
+    this.vdpLatch = false;
     this.vdpRegs[14] = (va >> 14) & 0x07;
     let da = Math.floor(dstAddr) & 0xffff;
     for (let i = 0; i < len; i++) {
@@ -3802,8 +3828,8 @@ export class MsxDisplay {
       va = (va + 1) & mask;
       da = (da + 1) & 0xffff;
     }
+    this.vdpReadAhead = this.vram[va];
     this.vdpAddr = va;
-    this.vdpRegs[14] = (va >> 14) & 0x07;
   }
 
   private msxCodeToChar(code: number): string {
@@ -6364,7 +6390,10 @@ export class MsxDisplay {
         }
       } else {
         const useExtendedColor =
-          band.screenMode === 2 || band.screenMode === 4 || band.vramExtendedColor;
+          band.screenMode === 2 ||
+          band.screenMode === 4 ||
+          band.vramExtendedColor ||
+          ((band.r0 & 0x06) !== 0 && (band.r1 & 0x18) === 0);
         const nameTableBase = ((band.r2 & 0x7f) * 0x0400) & 0x1ffff;
         const patTableBase = useExtendedColor
           ? ((band.r4 & 0x3c) * 0x0800) & 0x1ffff
@@ -6373,23 +6402,23 @@ export class MsxDisplay {
         const colTableBase = useExtendedColor
           ? (colHigh | ((band.r3 & 0x80) !== 0 ? 0x2000 : 0x0000)) & 0x1ffff
           : (colHigh | ((band.r3 & 0xff) * 0x0040)) & 0x1ffff;
+        const isGraphic3 = band.screenMode === 4 || ((band.r0 & 0x0e) === 0x04 && (band.r1 & 0x18) === 0);
         const third = tileY >> 3;
-        const patBankOffset = useExtendedColor ? (third & (band.r4 & 0x03)) * 0x0800 : 0;
-        const colBankOffset = useExtendedColor ? (third & ((band.r3 >> 5) & 0x03)) * 0x0800 : 0;
-        const bgRgb =
-          band.screenMode === 2 || band.screenMode === 4
-            ? (band.r8 & 0x20) !== 0
-              ? this.getColorRgb(0)
-              : bdRgb
-            : bdRgb;
+        const patBankMask = isGraphic3 ? 0x03 : band.r4 & 0x03;
+        const colBankMask = isGraphic3 ? 0x03 : (band.r3 >> 5) & 0x03;
+        const colChMask = isGraphic3 ? 0xff : ((band.r3 & 0x1f) << 3) | 0x07;
+        const patBankOffset = useExtendedColor ? (third & patBankMask) * 0x0800 : 0;
+        const colBankOffset = useExtendedColor ? (third & colBankMask) * 0x0800 : 0;
+        const bgRgb = (band.r8 & 0x20) !== 0 ? this.getColorRgb(0) : bdRgb;
 
         const pntRow = nameTableBase + tileY * COLS;
         let dst = sy * MSX_WIDTH * 4;
         for (let tileX = 0; tileX < COLS; tileX++) {
           const ch = this.vram[(pntRow + tileX) & 0x1ffff];
-          const patByte = this.vram[(patTableBase + patBankOffset + ch * 8 + py) & 0x1ffff];
+          const maskedCh = useExtendedColor ? ch & colChMask : ch;
+          const patByte = this.vram[(patTableBase + patBankOffset + maskedCh * 8 + py) & 0x1ffff];
           const colByte = useExtendedColor
-            ? this.vram[(colTableBase + colBankOffset + ch * 8 + py) & 0x1ffff]
+            ? this.vram[(colTableBase + colBankOffset + maskedCh * 8 + py) & 0x1ffff]
             : this.vram[(colTableBase + (ch >> 3)) & 0x1ffff];
           const fgIdx = (colByte >> 4) & 0x0f;
           const bgIdx = colByte & 0x0f;
@@ -6503,12 +6532,12 @@ export class MsxDisplay {
     hqTextCollector?: HqVramTextCell[]
   ): void {
     const data = this.vdpImageData.data;
+    // On TMS9918A / V9938 (SCREEN 1, 2, 4), color code 0 in either nibble of the Color Table
+    // is transparent and shows the VDP R#7 backdrop color (unless V9938 R#8 bit 5 TP is set).
     const bgRgb =
-      this.screenMode === 2 || this.screenMode === 4
-        ? (this.vdpRegs[8] & 0x20) !== 0
-          ? this.getColorRgb(0)
-          : this.getColorRgb(this.vdpRegs[7] & 0x0f)
-        : this.getColorRgb(this.bgColor === 0 ? this.bdColor : this.bgColor);
+      (this.vdpRegs[8] & 0x20) !== 0
+        ? this.getColorRgb(0)
+        : this.getColorRgb(this.vdpRegs[7] & 0x0f);
 
     if (hqTextCollector) {
       this.hasSpriteTileMask = false;
@@ -6520,7 +6549,10 @@ export class MsxDisplay {
       // - Standard SCREEN 1 (!useExtendedColor): single pattern bank (VDP(4) * 0x800) + 32-byte color table (VDP(3) * 0x40 + (ch >> 3))
       // - Extended SCREEN 1.5/2/4 (useExtendedColor): 3 pattern/color banks with per-row color attributes
       const useExtendedColor =
-        this.screenMode === 2 || this.screenMode === 4 || this.vramExtendedColor;
+        this.screenMode === 2 ||
+        this.screenMode === 4 ||
+        this.vramExtendedColor ||
+        ((this.vdpRegs[0] & 0x06) !== 0 && (this.vdpRegs[1] & 0x18) === 0);
       const nameTableBase =
         this.screenMode === 1 || this.screenMode === 2 || this.screenMode === 4
           ? this.getDisplayNameTableBase()
@@ -6532,8 +6564,11 @@ export class MsxDisplay {
       const colTableBase = useExtendedColor
         ? (colHigh | ((this.vdpRegs[3] & 0x80) !== 0 ? 0x2000 : 0x0000)) & 0x1ffff
         : (colHigh | ((this.vdpRegs[3] & 0xff) * 0x0040)) & 0x1ffff;
-      const patBankMask = this.vdpRegs[4] & 0x03;
-      const colBankMask = (this.vdpRegs[3] >> 5) & 0x03;
+      const isGraphic3 =
+        this.screenMode === 4 || ((this.vdpRegs[0] & 0x0e) === 0x04 && (this.vdpRegs[1] & 0x18) === 0);
+      const patBankMask = isGraphic3 ? 0x03 : this.vdpRegs[4] & 0x03;
+      const colBankMask = isGraphic3 ? 0x03 : (this.vdpRegs[3] >> 5) & 0x03;
+      const colChMask = isGraphic3 ? 0xff : ((this.vdpRegs[3] & 0x1f) << 3) | 0x07;
 
       for (let tileY = 0; tileY < ROWS; tileY++) {
         const third = tileY >> 3;
@@ -6541,9 +6576,10 @@ export class MsxDisplay {
         const colBankOffset = useExtendedColor ? (third & colBankMask) * 0x0800 : 0;
         for (let tileX = 0; tileX < COLS; tileX++) {
           const ch = this.vram[(nameTableBase + tileY * COLS + tileX) & 0x1ffff];
-          const patBase = (patTableBase + patBankOffset + ch * 8) & 0x1ffff;
+          const maskedCh = useExtendedColor ? ch & colChMask : ch;
+          const patBase = (patTableBase + patBankOffset + maskedCh * 8) & 0x1ffff;
           const colBase = useExtendedColor
-            ? (colTableBase + colBankOffset + ch * 8) & 0x1ffff
+            ? (colTableBase + colBankOffset + maskedCh * 8) & 0x1ffff
             : (colTableBase + (ch >> 3)) & 0x1ffff;
 
           if (hqTextCollector && this.isUnmodifiedRomChar(ch, patBase, false)) {
@@ -8329,5 +8365,75 @@ export class MsxDisplay {
         3 * textScale
       );
     }
+  }
+
+  public exportStateSnapshot(): DisplayStateSnapshot {
+    return {
+      screenMode: this.screenMode,
+      fgColor: this.fgColor,
+      bgColor: this.bgColor,
+      bdColor: this.bdColor,
+      textCols: this.textCols,
+      marginX: this.marginX,
+      cursorX: this.cursorX,
+      cursorY: this.cursorY,
+      displayPage: this.displayPage,
+      activePage: this.activePage,
+      spriteSize: this.spriteSize,
+      vramCustomized: this.vramCustomized,
+      vramExtendedColor: this.vramExtendedColor,
+      vdpRegsB64: uint8ToBase64(this.vdpRegs),
+      paletteRgb: this.paletteRgb.map((c) => [c[0], c[1], c[2]] as [number, number, number]),
+      vramB64: uint8ToBase64(this.vram),
+    };
+  }
+
+  public importStateSnapshot(snap: DisplayStateSnapshot): void {
+    this.screenMode = Math.max(0, Math.min(12, Math.floor(snap.screenMode)));
+    this.fgColor = this.normalizeColorCode(snap.fgColor);
+    this.bgColor = this.normalizeColorCode(snap.bgColor);
+    this.bdColor = this.normalizeColorCode(snap.bdColor);
+    this.textCols = Math.max(1, Math.min(80, Math.floor(snap.textCols || COLS)));
+    this.marginX = Math.max(0, Math.floor(snap.marginX || 0));
+    this.cursorX = Math.max(0, Math.floor(snap.cursorX || 0));
+    this.cursorY = Math.max(0, Math.floor(snap.cursorY || 0));
+    this.displayPage = Math.max(0, Math.min(3, Math.floor(snap.displayPage || 0)));
+    this.activePage = Math.max(0, Math.min(3, Math.floor(snap.activePage || 0)));
+    this.spriteSize = Math.max(0, Math.min(3, Math.floor(snap.spriteSize || 0)));
+    this.vramCustomized = Boolean(snap.vramCustomized);
+    this.vramExtendedColor = Boolean(snap.vramExtendedColor);
+
+    const regs = base64ToUint8(snap.vdpRegsB64);
+    this.vdpRegs.fill(0);
+    this.vdpRegs.set(regs.subarray(0, this.vdpRegs.length));
+
+    if (Array.isArray(snap.paletteRgb) && snap.paletteRgb.length >= 16) {
+      for (let i = 0; i < 16; i++) {
+        const c = snap.paletteRgb[i];
+        this.paletteRgb[i] = [c[0] & 0xff, c[1] & 0xff, c[2] & 0xff];
+      }
+      this.syncPaletteCaches();
+    }
+
+    const vramBytes = base64ToUint8(snap.vramB64);
+    this.vram.fill(0);
+    this.vram.set(vramBytes.subarray(0, this.vram.length));
+
+    if (this.screenMode === 6 || this.screenMode === 7) {
+      this.gfxWidth = 512;
+      this.gfxHeight = (this.vdpRegs[9] & 0x80) !== 0 ? 212 : 192;
+    } else if (this.screenMode >= 5) {
+      this.gfxWidth = 256;
+      this.gfxHeight = (this.vdpRegs[9] & 0x80) !== 0 ? 212 : 192;
+      this.syncGfxPagesFromVram();
+    } else {
+      this.gfxWidth = MSX_WIDTH;
+      this.gfxHeight = MSX_HEIGHT;
+    }
+
+    this.syncSpritePlanesFromVram();
+    this.syncBorderColor();
+    this.onDisplayConfigChange?.();
+    this.forceRedraw();
   }
 }

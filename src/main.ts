@@ -60,6 +60,17 @@ import {
 } from './virtualDisk';
 import { assembleZ80, type AssembleError } from './z80Assembler';
 import { extractDskImage, isDskBuffer } from './dskReader';
+import { extractCasArchive, isCasBuffer } from './casReader';
+import { decodeWavToCas, isWavBuffer } from './wavCasDecoder';
+import {
+  base64ToUint8,
+  deserializeStateSave,
+  isStaBuffer,
+  serializeStateSave,
+  STA_MAGIC,
+  uint8ToBase64,
+  type MsxStateSavePayload,
+} from './stateSave';
 import { extractLzhArchive, isLzhBuffer } from './lzhReader';
 import { extractZipArchive, isZipBuffer } from './zipReader';
 import { createZipArchive, encodeTextCrlf, type ZipWriteEntry } from './zipWriter';
@@ -162,6 +173,7 @@ class RetroBasicDojoApp {
   private btnLoad = document.getElementById('btn-load') as HTMLButtonElement;
   private btnSave = document.getElementById('btn-save') as HTMLButtonElement;
   private btnSaveZip = document.getElementById('btn-save-zip') as HTMLButtonElement;
+  private btnSaveState = document.getElementById('btn-save-state') as HTMLButtonElement | null;
   private btnBinDisk = document.getElementById('btn-bindisk') as HTMLButtonElement;
   private btnCopy = document.getElementById('btn-copy') as HTMLButtonElement;
   private btnPaste = document.getElementById('btn-paste') as HTMLButtonElement;
@@ -224,7 +236,7 @@ class RetroBasicDojoApp {
 
   // App state
   private datEditor!: DatEditorController;
-  private debugLogger = new DebugLogger(200);
+  private debugLogger = new DebugLogger(500);
   private debugLogOpen = false;
   private debugLogDirty = false;
   private activeEditorTab: 'basic' | 'asm' | 'dat' = 'basic';
@@ -1154,6 +1166,12 @@ class RetroBasicDojoApp {
       this.audio.playClick();
     });
 
+    this.btnSaveState?.addEventListener('click', () => {
+      void this.saveStateFile();
+      this.audio.unlock();
+      this.audio.playClick();
+    });
+
     this.btnCopy.addEventListener('click', () => {
       this.audio.unlock();
       this.audio.playClick();
@@ -1853,14 +1871,34 @@ class RetroBasicDojoApp {
         }
         const diskBin = selectMainBinFile(diskFiles);
         if (diskBin) {
-          const stub = this.buildBinLaunchStub(diskBin.name);
+          if (diskBin.isRom && diskBin.isMegaRom) {
+            const sizeKb = Math.round(diskBin.bytes.length / 1024);
+            this.debugLogger.warn(
+              'DISK',
+              `MegaROM "${diskBin.name}" (${sizeKb}KB) はバンク切替マッパーが必要なため現在未対応です`,
+              { detail: `INIT=${formatHex16(diskBin.execAddr)} / ${diskBin.bytes.length}B` }
+            );
+            this.showToast(
+              `「${diskBin.name}」(${sizeKb}KB) はバンク切替 MegaROM のため現在未対応です（8KB〜48KB の標準ROMに対応）`,
+              'warn'
+            );
+            return;
+          }
+          const stub = this.buildBinLaunchStub(diskBin.name, diskBin.isRom);
           this.debugLogger.info(
             'DISK',
-            `エディタ空のため仮想ディスクから "${diskBin.name}" を BLOAD 起動`,
+            diskBin.isRom
+              ? `エディタ空のため仮想ディスクから "${diskBin.name}" を ROM 起動 (${formatHex16(diskBin.startAddr)}〜${formatHex16(diskBin.endAddr)} / INIT ${formatHex16(diskBin.execAddr)})`
+              : `エディタ空のため仮想ディスクから "${diskBin.name}" を BLOAD 起動`,
             { detail: `仮想ディスク ${diskFiles.length}件` }
           );
           this.loadBasicCodeIntoEditor(diskBin.name, stub, true);
-          this.showToast(`仮想ディスクから「${diskBin.name}」を BLOAD 起動しました！`, 'success');
+          this.showToast(
+            diskBin.isRom
+              ? `仮想ディスクから「${diskBin.name}」を ROM 起動しました！`
+              : `仮想ディスクから「${diskBin.name}」を BLOAD 起動しました！`,
+            'success'
+          );
           return;
         }
       }
@@ -2397,6 +2435,113 @@ class RetroBasicDojoApp {
       const msg = err instanceof Error ? err.message : 'ZIPファイルの生成または保存中にエラーが発生しました';
       this.showToast(`PCへのZIP保存に失敗しました: ${msg}`, 'warn');
     }
+  }
+
+  public async saveStateFile(): Promise<void> {
+    try {
+      const virtualDisk = this.interpreter.listBinFiles().map((f) => ({
+        name: f.name,
+        relativePath: f.relativePath,
+        bytesB64: uint8ToBase64(f.bytes),
+      }));
+      const payload: MsxStateSavePayload = {
+        magic: STA_MAGIC,
+        version: 1,
+        savedAt: new Date().toISOString(),
+        editor: {
+          basicCode: this.editor.value,
+          asmCode: this.asmEditor.value,
+          activeTab: this.activeEditorTab,
+          loadedFileBaseName: this.loadedFileBaseName,
+        },
+        display: this.display.exportStateSnapshot(),
+        interpreter: this.interpreter.exportStateSnapshot(),
+        virtualDisk,
+      };
+      const bytes = serializeStateSave(payload);
+      const customStem = this.loadedFileBaseName ? this.getMsxExportStem('') : '';
+      const fileName = customStem ? `${customStem.toLowerCase()}.sta` : 'msx_state.sta';
+
+      const outcome = await this.saveBytesToLocalPc(
+        fileName,
+        bytes,
+        'application/octet-stream',
+        'MSX ステートセーブ (.sta)',
+        '.sta'
+      );
+
+      if (outcome.status === 'cancelled') {
+        this.showToast('ステートセーブ (.sta) の保存をキャンセルしました', 'info');
+        return;
+      }
+      if (outcome.status === 'failed') {
+        this.showToast(
+          `ステートセーブ (.sta) の保存に失敗しました（${outcome.error ?? 'ブラウザのダウンロード設定をご確認ください'}）`,
+          'warn'
+        );
+        return;
+      }
+
+      this.audio.playRenumChime();
+      this.debugLogger.info(
+        'DISK',
+        `ステートセーブ "${outcome.fileName}" を保存 (${bytes.length.toLocaleString()}B / 仮想ディスク${virtualDisk.length}件)`
+      );
+      this.showToast(
+        `💿 ステートセーブ「${outcome.fileName}」を保存しました（${bytes.length.toLocaleString()}B・仮想ディスク${virtualDisk.length}件）`,
+        'success'
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'ステートセーブの作成に失敗しました';
+      this.showToast(`ステートセーブ (.sta) の保存に失敗しました: ${msg}`, 'error');
+    }
+  }
+
+  private restoreStateFile(fileName: string, bytes: Uint8Array): void {
+    const payload = deserializeStateSave(bytes);
+    this.closeBinDiskModal();
+
+    // Restore virtual disk
+    this.interpreter.clearBinFiles();
+    if (Array.isArray(payload.virtualDisk)) {
+      for (const entry of payload.virtualDisk) {
+        if (!entry || !entry.name || !entry.bytesB64) continue;
+        this.interpreter.addBinFile(
+          entry.name,
+          base64ToUint8(entry.bytesB64),
+          entry.relativePath
+        );
+      }
+    }
+    this.syncBinDiskUi();
+
+    // Restore editor contents
+    if (payload.editor) {
+      this.loadedFileBaseName = payload.editor.loadedFileBaseName ?? null;
+      this.editor.value = payload.editor.basicCode ?? '';
+      this.resetHistory(this.editor.value);
+      this.syncEditorMeta();
+      this.setAsmEditorCode(payload.editor.asmCode ?? '', true);
+      if (payload.editor.activeTab) {
+        this.setEditorTab(payload.editor.activeTab);
+      }
+    }
+
+    // Restore VDP/VRAM & Interpreter RAM/CPU state
+    this.display.importStateSnapshot(payload.display);
+    this.interpreter.importStateSnapshot(payload.interpreter);
+    this.state.screenMode = this.display.screenMode;
+    this.msxScreenMode.textContent = `SCREEN ${this.display.screenMode}`;
+    this.audio.playRenumChime();
+
+    this.debugLogger.info(
+      'DISK',
+      `ステートセーブ "${fileName}" を復元しました (SCREEN ${this.display.screenMode} / 仮想ディスク${payload.virtualDisk?.length ?? 0}件)`
+    );
+    this.showToast(
+      `💿 ステートセーブ「${fileName}」を復元しました！（SCREEN ${this.display.screenMode}・仮想ディスク${payload.virtualDisk?.length ?? 0}件）`,
+      'success'
+    );
   }
 
   private async copyProgram(): Promise<void> {
@@ -4862,9 +5007,21 @@ class RetroBasicDojoApp {
     inputs: Array<{ name: string; bytes: Uint8Array }>,
     options: { source: 'load-btn' | 'global-drop' | 'bindisk'; autoRun: boolean }
   ): Promise<void> {
+    // Check if a .STA state save file was dropped/loaded
+    const staItem = inputs.find((item) => /\.sta$/i.test(item.name) || isStaBuffer(item.bytes));
+    if (staItem) {
+      try {
+        this.restoreStateFile(staItem.name, staItem.bytes);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'ステートセーブ (.sta) の復元に失敗しました';
+        this.showToast(`「${staItem.name}」: ${msg}`, 'error');
+      }
+      return;
+    }
+
     const addedEntries: VirtualBinFile[] = [];
     let archiveName: string | undefined;
-    let archiveKind: 'ZIP' | 'LZH' | 'DSK' = 'ZIP';
+    let archiveKind: 'ZIP' | 'LZH' | 'DSK' | 'CAS' | 'WAV' = 'ZIP';
     let nestedDskName: string | undefined;
     let extractedArchiveCount = 0;
 
@@ -4873,20 +5030,24 @@ class RetroBasicDojoApp {
     ): void => {
       const isDskEntry = (e: { name: string; bytes: Uint8Array }): boolean =>
         /\.dsk$/i.test(e.name) || isDskBuffer(e.bytes);
+      const isCasEntry = (e: { name: string; bytes: Uint8Array }): boolean =>
+        /\.cas$/i.test(e.name) || isCasBuffer(e.bytes);
+      const isWavEntry = (e: { name: string; bytes: Uint8Array }): boolean =>
+        /\.wav$/i.test(e.name) || isWavBuffer(e.bytes);
       const isTopLevelProgramEntry = (e: { name: string; bytes: Uint8Array }): boolean => {
-        if (isDskEntry(e)) return false;
+        if (isDskEntry(e) || isCasEntry(e) || isWavEntry(e)) return false;
         if (
-          /\.(BAS|LDR|BIN|ROM|SC[0-8A-C]|SR[5-8A-C]|GE[5-8A-C]|ASM|Z80|S)$/i.test(e.name)
+          /\.(BAS|LDR|BIN|ROM|MX1|MX2|COM|SC[0-8A-C]|SR[5-8A-C]|GE[5-8A-C]|ASM|Z80|S)$/i.test(e.name)
         ) {
           return true;
         }
         return e.bytes.byteLength >= 7 && e.bytes[0] === 0xfe;
       };
 
-      const hasDsk = entries.some(isDskEntry);
+      const hasNestedImage = entries.some((e) => isDskEntry(e) || isCasEntry(e) || isWavEntry(e));
       const hasTopLevelProgram = entries.some(isTopLevelProgramEntry);
 
-      if (hasDsk && !hasTopLevelProgram) {
+      if (hasNestedImage && !hasTopLevelProgram) {
         for (const entry of entries) {
           if (isDskEntry(entry)) {
             try {
@@ -4913,6 +5074,39 @@ class RetroBasicDojoApp {
               const msg = err instanceof Error ? err.message : 'DSK の展開に失敗しました';
               this.showToast(`「${entry.name}」: ${msg}`, 'error');
             }
+          } else if (isCasEntry(entry)) {
+            try {
+              const casFiles = extractCasArchive(entry.bytes, entry.name);
+              if (!nestedDskName) nestedDskName = entry.name;
+              for (const sub of casFiles) {
+                const added = this.interpreter.addBinFile(
+                  sub.name,
+                  sub.bytes,
+                  `${entry.name}/${sub.path}`
+                );
+                addedEntries.push(added);
+              }
+            } catch (err) {
+              const msg = err instanceof Error ? err.message : 'CAS の展開に失敗しました';
+              this.showToast(`「${entry.name}」: ${msg}`, 'error');
+            }
+          } else if (isWavEntry(entry)) {
+            try {
+              const decoded = decodeWavToCas(entry.bytes);
+              const casFiles = extractCasArchive(decoded.casBytes, entry.name);
+              if (!nestedDskName) nestedDskName = entry.name;
+              for (const sub of casFiles) {
+                const added = this.interpreter.addBinFile(
+                  sub.name,
+                  sub.bytes,
+                  `${entry.name}/${sub.path}`
+                );
+                addedEntries.push(added);
+              }
+            } catch (err) {
+              const msg = err instanceof Error ? err.message : 'WAV カセット音声の復調に失敗しました';
+              this.showToast(`「${entry.name}」: ${msg}`, 'error');
+            }
           } else {
             const added = this.interpreter.addBinFile(entry.name, entry.bytes, entry.path);
             addedEntries.push(added);
@@ -4932,6 +5126,10 @@ class RetroBasicDojoApp {
       const looksLzh = !looksZip && (/\.lzh$/i.test(item.name) || isLzhBuffer(item.bytes));
       const looksDsk =
         !looksZip && !looksLzh && (/\.dsk$/i.test(item.name) || isDskBuffer(item.bytes));
+      const looksCas =
+        !looksZip && !looksLzh && !looksDsk && (/\.cas$/i.test(item.name) || isCasBuffer(item.bytes));
+      const looksWav =
+        !looksZip && !looksLzh && !looksDsk && !looksCas && (/\.wav$/i.test(item.name) || isWavBuffer(item.bytes));
 
       if (looksZip) {
         try {
@@ -4984,6 +5182,47 @@ class RetroBasicDojoApp {
           const msg = err instanceof Error ? err.message : 'DSK の展開に失敗しました';
           this.showToast(`「${item.name}」: ${msg}`, 'error');
         }
+      } else if (looksCas) {
+        try {
+          const entries = extractCasArchive(item.bytes, item.name);
+          if (entries.length === 0) {
+            this.showToast(`CAS「${item.name}」からプログラムを取り出せませんでした`, 'warn');
+            continue;
+          }
+          archiveName = item.name;
+          archiveKind = 'CAS';
+          extractedArchiveCount++;
+          for (const entry of entries) {
+            const added = this.interpreter.addBinFile(entry.name, entry.bytes, entry.path);
+            addedEntries.push(added);
+          }
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : 'CAS の展開に失敗しました';
+          this.showToast(`「${item.name}」: ${msg}`, 'error');
+        }
+      } else if (looksWav) {
+        try {
+          const decoded = decodeWavToCas(item.bytes);
+          const entries = extractCasArchive(decoded.casBytes, item.name);
+          if (entries.length === 0) {
+            this.showToast(`WAV「${item.name}」からカセットデータを取り出せませんでした`, 'warn');
+            continue;
+          }
+          archiveName = item.name;
+          archiveKind = 'WAV';
+          extractedArchiveCount++;
+          this.debugLogger.info(
+            'DISK',
+            `WAVカセット音声 "${item.name}" を ${decoded.baud}bps で復調 (${decoded.blockCount}ブロック -> ${entries.length}件)`
+          );
+          for (const entry of entries) {
+            const added = this.interpreter.addBinFile(entry.name, entry.bytes, entry.path);
+            addedEntries.push(added);
+          }
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : 'WAV カセット音声の復調に失敗しました';
+          this.showToast(`「${item.name}」: ${msg}`, 'error');
+        }
       } else {
         try {
           const added = this.interpreter.addBinFile(item.name, item.bytes);
@@ -5001,7 +5240,7 @@ class RetroBasicDojoApp {
     const sourceLabelForLog =
       extractedArchiveCount > 0 && archiveName
         ? nestedDskName
-          ? `${archiveKind}「${archiveName}」/ DSK「${nestedDskName}」`
+          ? `${archiveKind}「${archiveName}」/ 「${nestedDskName}」`
           : `${archiveKind}「${archiveName}」`
         : '個別ファイル';
     const basCount = addedEntries.filter((f) => f.fileKind === 'bas').length;
@@ -5061,7 +5300,7 @@ class RetroBasicDojoApp {
 
       if (extractedArchiveCount > 0 && archiveName) {
         const sourceLabel = nestedDskName
-          ? `${archiveKind}「${archiveName}」内の DSK「${nestedDskName}」`
+          ? `${archiveKind}「${archiveName}」内の「${nestedDskName}」`
           : `${archiveKind}「${archiveName}」`;
         this.showToast(
           `${sourceLabel}から ${addedEntries.length}件を仮想ディスクに登録し、「${mainBas.name}」を自動起動しました！`,
@@ -5094,7 +5333,7 @@ class RetroBasicDojoApp {
       return;
     }
 
-    // No .BAS entry found: check .BIN files
+    // No .BAS entry found: check .BIN / .ROM / .MX1 / .MX2 / .COM files
     const mainBin = selectMainBinFile(addedEntries, nestedDskName ?? archiveName);
     const shouldAutoLaunchBin =
       Boolean(mainBin) &&
@@ -5119,27 +5358,61 @@ class RetroBasicDojoApp {
           `仮想ディスクに「${mainBin.name}」を登録し、プログラムを起動しました！`,
           'success'
         );
+      } else if (mainBin.isRom && mainBin.isMegaRom) {
+        const sizeKb = Math.round(mainBin.bytes.length / 1024);
+        this.debugLogger.warn(
+          'DISK',
+          `MegaROM "${mainBin.name}" (${sizeKb}KB) はバンク切替マッパーが必要なため現在未対応です`,
+          { detail: `${mainBin.bytes.length}B / INIT=${formatHex16(mainBin.execAddr)} / ヘッダ=MegaROM` }
+        );
+        this.showToast(
+          `「${mainBin.name}」(${sizeKb}KB) はバンク切替 MegaROM のため現在未対応です（8KB〜48KB の標準カートリッジROMに対応）`,
+          'warn'
+        );
       } else {
         const gfxMode = detectMsxScreenModeFromFilename(mainBin.name);
-        const stub = this.buildBinLaunchStub(mainBin.name);
+        const stub = this.buildBinLaunchStub(mainBin.name, Boolean(mainBin.isRom), Boolean(mainBin.isCom));
+        const launchDesc =
+          gfxMode !== null
+            ? `SCREEN ${gfxMode}`
+            : mainBin.isRom
+              ? `ROM Slot 2 ${formatHex16(mainBin.startAddr)}〜${formatHex16(mainBin.endAddr)} / INIT ${formatHex16(mainBin.execAddr)}`
+              : mainBin.isCom
+                ? `MSX-DOS .COM TPA &H0100 (${mainBin.payloadLength}B)`
+                : `BLOAD ${formatHex16(mainBin.startAddr)} / EXEC ${formatHex16(mainBin.execAddr)}`;
+        const headerLabel = mainBin.isRom
+          ? `MSX ROM (${(mainBin.romKind ?? 'rom').toUpperCase()})`
+          : mainBin.isCom
+            ? 'MSX-DOS COM'
+            : mainBin.hasMsxHeader
+              ? 'MSX BIN'
+              : 'RAW';
         this.debugLogger.info(
           'DISK',
-          `バイナリ自動起動: "${mainBin.name}" (${gfxMode !== null ? `SCREEN ${gfxMode}` : `BLOAD ${formatHex16(mainBin.startAddr)} / EXEC ${formatHex16(mainBin.execAddr)}`})`,
-          { detail: `${mainBin.bytes.length}B / ヘッダ=${mainBin.hasMsxHeader ? 'MSX BIN' : 'RAW'}` }
+          `${mainBin.isRom ? 'ROM自動起動' : mainBin.isCom ? 'MSX-DOS .COM自動起動' : 'バイナリ自動起動'}: "${mainBin.name}" (${launchDesc})`,
+          { detail: `${mainBin.bytes.length}B / ヘッダ=${headerLabel}` }
         );
         this.loadBasicCodeIntoEditor(mainBin.name, stub, true);
         const sourceLabel =
           extractedArchiveCount > 0 && archiveName
             ? nestedDskName
-              ? `${archiveKind}「${archiveName}」内の DSK「${nestedDskName}」`
+              ? `${archiveKind}「${archiveName}」内の「${nestedDskName}」`
               : `${archiveKind}「${archiveName}」`
             : null;
         this.showToast(
           gfxMode !== null
             ? `「${mainBin.name}」を仮想ディスクに登録し、SCREEN ${gfxMode} で表示しました！`
-            : sourceLabel
-              ? `${sourceLabel}の ${addedEntries.length}件を仮想ディスクに登録し、「${mainBin.name}」を BLOAD 起動しました！`
-              : `「${mainBin.name}」を仮想ディスクに登録し、BLOAD 自動起動しました！`,
+            : mainBin.isRom
+              ? sourceLabel
+                ? `${sourceLabel}の ${addedEntries.length}件を仮想ディスクに登録し、「${mainBin.name}」を ROM 起動しました！`
+                : `「${mainBin.name}」を仮想ディスクに登録し、ROM 自動起動しました！`
+              : mainBin.isCom
+                ? sourceLabel
+                  ? `${sourceLabel}の ${addedEntries.length}件を仮想ディスクに登録し、「${mainBin.name}」を MSX-DOS 起動しました！`
+                  : `「${mainBin.name}」を仮想ディスクに登録し、MSX-DOS (.COM) 起動しました！`
+                : sourceLabel
+                  ? `${sourceLabel}の ${addedEntries.length}件を仮想ディスクに登録し、「${mainBin.name}」を BLOAD 起動しました！`
+                  : `「${mainBin.name}」を仮想ディスクに登録し、BLOAD 自動起動しました！`,
           'success'
         );
       }
@@ -5150,22 +5423,26 @@ class RetroBasicDojoApp {
     if (extractedArchiveCount > 0) {
       this.debugLogger.warn(
         'DISK',
-        `自動起動できる .BAS / .BIN が見つかりませんでした（${addedEntries.length}件登録）`,
+        `自動起動できる .BAS / .BIN / .ROM / .COM が見つかりませんでした（${addedEntries.length}件登録）`,
         { detail: sampleNames }
       );
     }
     this.audio.playRenumChime();
     if (addedEntries.length === 1) {
       const entry = addedEntries[0];
-      const detail = entry.hasMsxHeader
-        ? `${entry.name} (${formatHex16(entry.startAddr)}〜${formatHex16(entry.endAddr)})`
-        : `${entry.name} (${entry.bytes.length}B)`;
+      const detail = entry.isRom
+        ? `${entry.name} (${formatHex16(entry.startAddr)}〜${formatHex16(entry.endAddr)} / INIT:${formatHex16(entry.execAddr)})`
+        : entry.isCom
+          ? `${entry.name} (MSX-DOS &H0100 / ${entry.bytes.length}B)`
+          : entry.hasMsxHeader
+            ? `${entry.name} (${formatHex16(entry.startAddr)}〜${formatHex16(entry.endAddr)})`
+            : `${entry.name} (${entry.bytes.length}B)`;
       this.showToast(`仮想ディスクに「${detail}」を登録しました`, 'success');
     } else {
       const sourceLabel =
         extractedArchiveCount > 0 && archiveName
           ? nestedDskName
-            ? `${archiveKind}「${archiveName}」内の DSK「${nestedDskName}」`
+            ? `${archiveKind}「${archiveName}」内の「${nestedDskName}」`
             : `${archiveKind}「${archiveName}」`
           : null;
       this.showToast(
@@ -5177,7 +5454,7 @@ class RetroBasicDojoApp {
     }
   }
 
-  private buildBinLaunchStub(filename: string): string {
+  private buildBinLaunchStub(filename: string, isRom = false, isCom = false): string {
     const gfxMode = detectMsxScreenModeFromFilename(filename);
     if (gfxMode !== null) {
       const needsPalette =
@@ -5191,6 +5468,12 @@ class RetroBasicDojoApp {
         lines.push('40 COLOR=RESTORE');
       }
       return lines.join('\n');
+    }
+    if (isRom) {
+      return `10 REM === MSX カートリッジROM 自動起動 ===\n20 BLOAD "${filename}", R`;
+    }
+    if (isCom) {
+      return `10 REM === MSX-DOS .COM 自動起動 ===\n20 BLOAD "${filename}", R`;
     }
     return `10 REM === 仮想ディスク バイナリ自動起動 ===\n20 BLOAD "${filename}", R`;
   }
@@ -5239,9 +5522,10 @@ class RetroBasicDojoApp {
       nameRow.className = 'bindisk-item-name-row';
 
       const badge = document.createElement('span');
-      badge.className = `bindisk-kind-badge bindisk-kind-${f.fileKind}`;
-      badge.textContent =
-        f.fileKind === 'bas'
+      badge.className = `bindisk-kind-badge bindisk-kind-${f.isRom ? 'rom' : f.fileKind}`;
+      badge.textContent = f.isRom
+        ? 'ROM'
+        : f.fileKind === 'bas'
           ? 'BAS'
           : f.fileKind === 'bin'
             ? 'BIN'
@@ -5258,6 +5542,10 @@ class RetroBasicDojoApp {
       metaEl.className = 'bindisk-item-meta';
       if (f.fileKind === 'bas') {
         metaEl.textContent = `MSX BASIC (${f.bytes.length}B)${f.relativePath && f.relativePath !== f.name ? ` · ${f.relativePath}` : ''}`;
+      } else if (f.isRom && f.isMegaRom) {
+        metaEl.textContent = `MegaROM (${Math.round(f.bytes.length / 1024)}KB · 未対応) · INIT:${formatHex16(f.execAddr)}`;
+      } else if (f.isRom) {
+        metaEl.textContent = `MSX ROM (${Math.round(f.bytes.length / 1024)}KB) · ${formatHex16(f.startAddr)}〜${formatHex16(f.endAddr)} / INIT:${formatHex16(f.execAddr)}`;
       } else if (f.hasMsxHeader) {
         metaEl.textContent = `MSX BIN (${f.bytes.length}B) · ${formatHex16(f.startAddr)}〜${formatHex16(f.endAddr)} / 実行:${formatHex16(f.execAddr)}`;
       } else if (f.fileKind === 'bin') {
@@ -5289,20 +5577,38 @@ class RetroBasicDojoApp {
         const runBinBtn = document.createElement('button');
         runBinBtn.type = 'button';
         runBinBtn.className = 'action-btn btn-run bindisk-mini-btn';
-        runBinBtn.textContent = gfxMode !== null ? `▶ SCREEN ${gfxMode}表示` : '▶ BLOAD起動';
+        runBinBtn.textContent =
+          gfxMode !== null ? `▶ SCREEN ${gfxMode}表示` : f.isRom ? '▶ ROM起動' : '▶ BLOAD起動';
         runBinBtn.title =
           gfxMode !== null
             ? `SCREEN ${gfxMode} で BLOAD "${f.name}", S 表示します`
-            : `BLOAD "${f.name}", R で即実行します`;
+            : f.isRom
+              ? `カートリッジROM "${f.name}" を Slot 2 に配置して INIT (${formatHex16(f.execAddr)}) から起動します`
+              : `BLOAD "${f.name}", R で即実行します`;
         runBinBtn.addEventListener('click', () => {
           this.audio.unlock();
           this.closeBinDiskModal();
-          const stub = this.buildBinLaunchStub(f.name);
+          if (f.isRom && f.isMegaRom) {
+            const sizeKb = Math.round(f.bytes.length / 1024);
+            this.debugLogger.warn(
+              'DISK',
+              `MegaROM "${f.name}" (${sizeKb}KB) はバンク切替マッパーが必要なため現在未対応です`,
+              { detail: `${f.bytes.length}B / INIT=${formatHex16(f.execAddr)}` }
+            );
+            this.showToast(
+              `「${f.name}」(${sizeKb}KB) はバンク切替 MegaROM のため現在未対応です`,
+              'warn'
+            );
+            return;
+          }
+          const stub = this.buildBinLaunchStub(f.name, f.isRom);
           this.loadBasicCodeIntoEditor(f.name, stub, true);
           this.showToast(
             gfxMode !== null
               ? `「${f.name}」を SCREEN ${gfxMode} で表示しました！`
-              : `「${f.name}」を BLOAD 起動しました！`,
+              : f.isRom
+                ? `「${f.name}」を ROM 起動しました！`
+                : `「${f.name}」を BLOAD 起動しました！`,
             'success'
           );
         });

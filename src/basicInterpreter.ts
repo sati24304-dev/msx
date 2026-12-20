@@ -18,6 +18,11 @@ import {
 import { FLAG_C, FLAG_PV, FLAG_S, FLAG_Z, Z80Cpu } from './z80';
 import type { AssembleSegment } from './z80Assembler';
 import { DebugLogger, hex8, hex16 } from './debugLog';
+import {
+  base64ToUint8,
+  uint8ToBase64,
+  type InterpreterStateSnapshot,
+} from './stateSave';
 
 const MSX_BIOS_NAMES: Record<number, string> = {
   0x0000: 'CHKRAM',
@@ -445,6 +450,12 @@ export class BasicInterpreter {
   private page0Ram = new Uint8Array(0x4000);
   private page1Ram = new Uint8Array(0x4000);
   private page1RamBloaded = false;
+  // Mounted MSX Cartridge ROM in Primary Slot 2 (Pages 0..2, &H0000..&HBFFF)
+  private cartRom: Uint8Array | null = null;
+  private cartRomStartAddr = 0x4000;
+  private cartRomEndAddr = 0x7fff;
+  private cartRomName: string | null = null;
+  private comProgramRunning = false;
   // MSX2 256KB Memory Mapper (ports &HFC..&HFF): default segments [3, 2, 1, 0] map to page0Ram, page1Ram, ram[8000..BFFF], ram[C000..FFFF]
   private mapperRegs = new Uint8Array([3, 2, 1, 0]);
   private mapperExtraBanks = new Map<number, Uint8Array>();
@@ -646,7 +657,7 @@ export class BasicInterpreter {
     this.display = display;
     this.audio = audio;
     this.callbacks = callbacks;
-    this.debugLog = debugLog ?? new DebugLogger(200);
+    this.debugLog = debugLog ?? new DebugLogger(500);
     this.z80 = new Z80Cpu({
       ram: this.ram,
       readPort: (port) => this.readIoPort(port),
@@ -716,8 +727,9 @@ export class BasicInterpreter {
       const count = this.vramPortWriteCount;
       this.vramPortWriteStart = null;
       this.vramPortWriteCount = 0;
+      const dedupeKey = count === 1 ? `vram-port-1b|${start & 0xf800}` : `vram-port|${start}|${count}`;
       this.debugLog.info('VRAM', `VRAMポート書込 (&H98): ${hex16(start)}〜 (${count}B)`, {
-        dedupeKey: `vram-port|${start}|${count}`,
+        dedupeKey,
       });
     }
     if (this.biosWrtvrmCount > 0 && this.biosWrtvrmStart !== null) {
@@ -3347,8 +3359,12 @@ export class BasicInterpreter {
           return false;
         case 'LOAD':
           return this.execLoad(rest);
+        case 'CLOAD':
+          return this.execCload(rest);
         case 'SAVE':
           this.execSave(rest);
+          return false;
+        case 'CSAVE':
           return false;
         case 'MERGE':
           return this.execMerge(rest);
@@ -4002,6 +4018,10 @@ export class BasicInterpreter {
     this.page0Ram.fill(0x00);
     this.page1Ram.fill(0x00);
     this.page1RamBloaded = false;
+    this.cartRom = null;
+    this.cartRomStartAddr = 0x4000;
+    this.cartRomEndAddr = 0x7fff;
+    this.cartRomName = null;
     this.mapperRegs.set([3, 2, 1, 0]);
     this.mapperExtraBanks.clear();
     this.bdosDtaAddr = 0x0080;
@@ -4846,8 +4866,8 @@ export class BasicInterpreter {
     this.flushVramWriteSummary();
     this.interSlotReturnStack = [];
     this.waitingForBlockingKey = false;
-    // Ensure Page 0/1 map back to Main/BASIC ROM (Slot 0) when control returns to BASIC
-    this.primarySlotReg = (this.primarySlotReg & 0xf0) | 0x00;
+    // Ensure Page 3/2 map back to Slot 3 RAM and Page 1/0 map back to Slot 0 Main/BASIC ROM when control returns to BASIC
+    this.primarySlotReg = 0xf0;
 
     // If a string lvalue was passed to USR(s$) and the Z80 routine mutated the input
     // descriptor (&HF1F8) or its buffer (&HF200) in-place, sync it back just like real MSX BASIC.
@@ -4948,10 +4968,12 @@ export class BasicInterpreter {
     this.z80RasterSliceBudget = budget;
     this.z80RasterSliceActive = true;
     this.display.beginRasterFrame();
+    this.audio.beginZ80PcmFrame(budget);
     const slice = this.z80.stepSlice(budget);
     this.syncZ80RasterScanline();
     this.z80RasterSliceActive = false;
     this.display.endRasterFrame();
+    this.audio.endZ80PcmFrame(slice.steps);
 
     if (slice.status === 'returned' || slice.status === 'halted') {
       return this.finalizeZ80Task(
@@ -5006,10 +5028,12 @@ export class BasicInterpreter {
     this.z80RasterSliceBudget = budget;
     this.z80RasterSliceActive = true;
     this.display.beginRasterFrame();
+    this.audio.beginZ80PcmFrame(budget);
     const slice = this.z80.stepSlice(budget);
     this.syncZ80RasterScanline();
     this.z80RasterSliceActive = false;
     this.display.endRasterFrame();
+    this.audio.endZ80PcmFrame(slice.steps);
     task.totalSteps += slice.steps;
     task.frames++;
 
@@ -5058,11 +5082,26 @@ export class BasicInterpreter {
       const satHex = Array.from({ length: 8 }, (_, i) =>
         this.display.vpeek128(satBase + i).toString(16).toUpperCase().padStart(2, '0')
       ).join(' ');
+      const palParts: string[] = [];
+      for (let i = 0; i < 16; i++) {
+        const pe = this.display.getPaletteEntry(i);
+        palParts.push(`${i.toString(16).toUpperCase()}:(${pe.r7},${pe.g7},${pe.b7})`);
+      }
+      const pntSample =
+        this.display.screenMode <= 4
+          ? ` PNT[192D]=${Array.from({ length: 6 }, (_, i) =>
+              this.display.vpeek128(0x192d + i).toString(16).toUpperCase().padStart(2, '0')
+            ).join(' ')} CT[2DF0]=${this.display.vpeek128(0x2df0).toString(16).toUpperCase().padStart(2, '0')}/${this.display.vpeek128(0x2e00).toString(16).toUpperCase().padStart(2, '0')}`
+          : '';
       const vdpSummary =
-        `SCR=${this.display.screenMode} DP=${this.display.displayPage} AP=${this.display.activePage} ` +
+        `SCR=${this.display.screenMode} EXT=${this.display.isVramExtendedColor() ? 1 : 0} ` +
+        `DP=${this.display.displayPage} AP=${this.display.activePage} ` +
         `R0=${hex8(this.display.getVdp(0))} R1=${hex8(this.display.getVdp(1))} R2=${hex8(this.display.getVdp(2))} ` +
-        `R8=${hex8(this.display.getVdp(8))} R15=${hex8(this.display.getVdp(15))} R23=${hex8(this.display.getVdp(23))} ` +
-        `R25=${hex8(this.display.getVdp(25))} R26=${hex8(this.display.getVdp(26))} R27=${hex8(this.display.getVdp(27))} ` +
+        `R3=${hex8(this.display.getVdp(3))} R4=${hex8(this.display.getVdp(4))} R5=${hex8(this.display.getVdp(5))} ` +
+        `R6=${hex8(this.display.getVdp(6))} R7=${hex8(this.display.getVdp(7))} R8=${hex8(this.display.getVdp(8))} ` +
+        `R10=${hex8(this.display.getVdp(10))} R14=${hex8(this.display.getVdp(14))} R15=${hex8(this.display.getVdp(15))} ` +
+        `R23=${hex8(this.display.getVdp(23))} R25=${hex8(this.display.getVdp(25))} ` +
+        `PAL=[${palParts.join(' ')}]${pntSample} ` +
         `KEYI=${this.isKeyiHookInstalled() ? hex8(this.ram[0xfd9a]) : 'OFF'} ` +
         `TIMI=${this.isTimiHookInstalled() ? hex8(this.ram[0xfd9f]) : 'OFF'} ` +
         `SAT[${hex16(satBase)}]=[${satHex}]`;
@@ -5136,7 +5175,10 @@ export class BasicInterpreter {
       }
     }
 
-    const binFile = this.getBinFile(rawFilename) ?? this.assembledBinary?.binFile;
+    let binFile = this.getBinFile(rawFilename) ?? this.assembledBinary?.binFile;
+    if (!binFile && /^CAS:/i.test(rawFilename.trim()) && !normalizedName) {
+      binFile = this.listBinFiles().find((f) => f.fileKind === 'bin');
+    }
     if (!binFile) {
       const displayName = normalizedName || rawFilename;
       this.debugLog.error('BLOAD', `BLOAD "${displayName}" 失敗: 仮想ディスクにファイルが見つかりません`);
@@ -5180,6 +5222,143 @@ export class BasicInterpreter {
         `BLOAD "${binFile.name}",S -> VRAM ${addrLabel} (${binFile.payloadLength}B)`
       );
       this.display.render();
+      return;
+    }
+
+    if (binFile.isRom) {
+      if (binFile.isMegaRom) {
+        const sizeKb = Math.round(binFile.bytes.length / 1024);
+        const hdrLabel =
+          binFile.romHeaderOffset === 0
+            ? 'AB@0000'
+            : binFile.romHeaderOffset === 0x4000
+              ? 'AB@4000'
+              : 'なし';
+        this.debugLog.warn(
+          'BLOAD',
+          `MegaROM "${binFile.name}" (${sizeKb}KB) はバンク切替マッパーが必要なため現在未対応です`,
+          {
+            pc: binFile.execAddr,
+            detail: `サイズ=${binFile.bytes.length}B / ヘッダ=${hdrLabel} / INIT=${hex16(binFile.execAddr)}`,
+          }
+        );
+        if (this.display.screenMode < 2) {
+          this.display.printLine(`MegaROM (${sizeKb}KB): ${binFile.name}`);
+          this.display.printLine('Bank-switched MegaROM (>64KB) is not supported yet');
+          this.display.render();
+        }
+        return;
+      }
+
+      const loadAddr = hasOffset ? offset & 0xffff : binFile.startAddr & 0xffff;
+      const copyLen = Math.min(binFile.payloadLength, 0x10000 - loadAddr);
+      const romBuf = new Uint8Array(0x10000);
+      romBuf.fill(0xff);
+      romBuf.set(
+        binFile.bytes.subarray(binFile.payloadOffset, binFile.payloadOffset + copyLen),
+        loadAddr
+      );
+      let mappedEnd = Math.min(0xffff, loadAddr + Math.max(0, copyLen - 1));
+      // Mirror 8KB cartridge ROM within its 16KB page (matching real MSX 8KB cartridge hardware)
+      if (copyLen === 0x2000 && (loadAddr === 0x4000 || loadAddr === 0x8000)) {
+        romBuf.set(
+          binFile.bytes.subarray(binFile.payloadOffset, binFile.payloadOffset + 0x2000),
+          loadAddr + 0x2000
+        );
+        mappedEnd = loadAddr + 0x3fff;
+      }
+
+      this.cartRom = romBuf;
+      this.cartRomStartAddr = loadAddr;
+      this.cartRomEndAddr = mappedEnd;
+      this.cartRomName = binFile.name;
+      this.comProgramRunning = false;
+
+      const execAddr = hasOffset
+        ? (binFile.execAddr + offset) & 0xffff
+        : binFile.execAddr & 0xffff;
+      // Configure Primary Slot Register (&HA8) for Cartridge ROM in Slot 2:
+      //   Page 3 (&HC000..&HFFFF): Slot 3 (Main RAM / Stack / System Work Area)
+      //   Page 2 (&H8000..&HBFFF): Slot 2 if ROM spans Page 2, else Slot 3 (RAM)
+      //   Page 1 (&H4000..&H7FFF): Slot 2 if ROM spans Page 1, else Slot 0 (BASIC ROM)
+      //   Page 0 (&H0000..&H3FFF): Slot 0 (Main BIOS ROM) unless INIT itself is in Page 0
+      const p3 = 3;
+      const p2 = loadAddr <= 0xbfff && mappedEnd >= 0x8000 ? 2 : 3;
+      const p1 = loadAddr <= 0x7fff && mappedEnd >= 0x4000 ? 2 : 0;
+      const p0 = execAddr < 0x4000 && loadAddr < 0x4000 ? 2 : 0;
+      const romSlotReg = ((p3 << 6) | (p2 << 4) | (p1 << 2) | p0) & 0xff;
+
+      this.debugLog.info(
+        'BLOAD',
+        `ROM "${binFile.name}"${autoRun ? ',R' : ''} -> Slot 2 ${hex16(loadAddr)}〜${hex16(mappedEnd)} (${copyLen}B)`,
+        {
+          pc: autoRun ? execAddr : loadAddr,
+          detail: `INIT=${hex16(execAddr)} / ヘッダ=MSX ROM (${(binFile.romKind ?? 'rom').toUpperCase()}) / &HA8=${hex8(romSlotReg)}`,
+        }
+      );
+
+      if (autoRun) {
+        // Disarm any stale H.KEYI / H.TIMI hooks before booting the cartridge ROM
+        this.ram.fill(0xc9, 0xfd9a, 0xfda4);
+        this.primarySlotReg = romSlotReg;
+        this.runZ80Routine(execAddr, 0, `ROM "${binFile.name}"`, 'stmt');
+      }
+      return;
+    }
+
+    if (binFile.isCom) {
+      // MSX-DOS .COM executable: map Slot 3 RAM across Pages 0..3 (&HA8 = &HFF),
+      // initialize CP/M / MSX-DOS zero-page (&H0000..&H00FF), and load payload at &H0100.
+      const loadAddr = 0x0100;
+      const maxLen = Math.min(binFile.payloadLength, 0xf000 - loadAddr);
+      this.primarySlotReg = 0xff;
+      this.mapperRegs[0] = 3;
+      this.mapperRegs[1] = 2;
+      this.mapperRegs[2] = 1;
+      this.mapperRegs[3] = 0;
+
+      // Initialize zero page (0x0000..0x00FF) in Page 0 RAM
+      this.page0Ram.fill(0, 0x0000, 0x0100);
+      // 0x0000: JP 0x0000 (warm boot -> intercepted as program exit)
+      this.page0Ram[0x0000] = 0xc3;
+      this.page0Ram[0x0001] = 0x00;
+      this.page0Ram[0x0002] = 0x00;
+      // 0x0005: JP 0xF100 (BDOS entry intercepted at 0x0005; (0x0006) = 0xF100 reports TPA top)
+      this.page0Ram[0x0005] = 0xc3;
+      this.page0Ram[0x0006] = 0x00;
+      this.page0Ram[0x0007] = 0xf1;
+      // Default FCB1 (0x005C) & FCB2 (0x006C) filled with spaces
+      this.page0Ram.fill(0x20, 0x005d, 0x0068);
+      this.page0Ram.fill(0x20, 0x006d, 0x0078);
+      // Empty command line tail at 0x0080
+      this.page0Ram[0x0080] = 0x00;
+      this.bdosDtaAddr = 0x0080;
+
+      for (let i = 0; i < maxLen; i++) {
+        const addr = loadAddr + i;
+        const b = binFile.bytes[binFile.payloadOffset + i];
+        this.writeZ80Memory(addr, b);
+        this.ram[addr] = b;
+      }
+
+      this.debugLog.info(
+        'BLOAD',
+        `MSX-DOS .COM "${binFile.name}"${autoRun ? ',R' : ''} -> RAM &H0100 (${maxLen}B)`,
+        {
+          pc: loadAddr,
+          detail: `TPA=&H0100〜&HF0FF / BDOS=&H0005 / &HA8=&HFF`,
+        }
+      );
+
+      if (autoRun) {
+        this.ram.fill(0xc9, 0xfd9a, 0xfda4);
+        this.comProgramRunning = true;
+        this.runZ80Routine(loadAddr, 0, `COM "${binFile.name}"`, 'stmt');
+        // In MSX-DOS, RET from a .COM program jumps to &H0000 (warm boot)
+        if (this.activeZ80Task) {
+          this.z80.push16(0x0000);
+        }
+      }
       return;
     }
 
@@ -5367,9 +5546,16 @@ export class BasicInterpreter {
     bank[offset] = val;
   }
 
+  private isCartRomAddr(addr: number): boolean {
+    if (!this.cartRom) return false;
+    const a = addr & 0xffff;
+    return a >= this.cartRomStartAddr && a <= this.cartRomEndAddr;
+  }
+
   /**
    * Z80 memory read supporting 4-page MSX slot banking via PPI &HA8,
    * MSX2 Memory Mapper (&HFC..&HFF) on Slot 3 RAM,
+   * mounted MSX Cartridge ROM on Slot 2 (Pages 0..2),
    * and Secondary Slot Select Register at &HFFFF when the Page 3 primary slot is expanded.
    */
   private readZ80Memory(addr: number): number {
@@ -5377,6 +5563,7 @@ export class BasicInterpreter {
     if (a < 0x4000) {
       const p0Slot = this.primarySlotReg & 0x03;
       if (p0Slot === 0 || p0Slot === 1) return this.readBiosRomByte(a);
+      if (p0Slot === 2 && this.isCartRomAddr(a)) return this.cartRom![a];
       if (p0Slot === 3) return this.readMapperSegment(this.mapperRegs[0], a);
       return 0xff;
     }
@@ -5385,12 +5572,13 @@ export class BasicInterpreter {
       if (p1Slot === 3) return this.readMapperSegment(this.mapperRegs[1], a - 0x4000);
       if (p1Slot === 0) return this.page1RamBloaded ? this.page1Ram[a - 0x4000] : this.ram[a];
       if (p1Slot === 1) return this.readMusicRomByte(a);
-      if (p1Slot === 2) return this.readDiskRomByte(a);
+      if (p1Slot === 2) return this.isCartRomAddr(a) ? this.cartRom![a] : this.readDiskRomByte(a);
       return 0xff;
     }
     if (a < 0xc000) {
       const p2Slot = (this.primarySlotReg >> 4) & 0x03;
       if (p2Slot === 3) return this.readMapperSegment(this.mapperRegs[2], a - 0x8000);
+      if (p2Slot === 2 && this.isCartRomAddr(a)) return this.cartRom![a];
       return 0xff;
     }
     if (a === 0xffff) {
@@ -5567,9 +5755,13 @@ export class BasicInterpreter {
       case 0xa0:
         this.psgRegLatch = v & 0x0f;
         break;
-      case 0xa1:
-        this.audio.setPsgRegister(this.psgRegLatch, v);
+      case 0xa1: {
+        const stepOff = this.z80RasterSliceActive
+          ? Math.max(0, this.z80.stepCount - this.z80RasterSliceStartStep)
+          : undefined;
+        this.audio.setPsgRegister(this.psgRegLatch, v, stepOff);
         break;
+      }
       case 0xa8:
         // 8255 PPI Port A: Primary Slot Select Register
         this.primarySlotReg = v;
@@ -5577,18 +5769,37 @@ export class BasicInterpreter {
       case 0xa9:
         // 8255 PPI Port B is input-only on MSX; ignore writes
         break;
-      case 0xaa:
-        // 8255 PPI Port C: store all 8 bits (bits 0..3 = keyboard row)
+      case 0xaa: {
+        // 8255 PPI Port C: bits 0..3 = keyboard row, bit 7 = 1-bit key-click/PCM speaker
+        const prevBit7 = (this.ppiPortC >> 7) & 1;
         this.ppiPortC = v;
+        const nextBit7 = (v >> 7) & 1;
+        if (nextBit7 !== prevBit7) {
+          const stepOff = this.z80RasterSliceActive
+            ? Math.max(0, this.z80.stepCount - this.z80RasterSliceStartStep)
+            : undefined;
+          this.audio.recordPpiSpeakerBit(nextBit7, stepOff);
+        }
         break;
+      }
       case 0xab:
         // 8255 PPI Control Register: bit 7=0 performs single-bit set/reset on Port C (&HAA)
         if ((v & 0x80) === 0) {
           const bit = (v >> 1) & 0x07;
+          const prevBit7 = (this.ppiPortC >> 7) & 1;
           if ((v & 0x01) !== 0) {
             this.ppiPortC = (this.ppiPortC | (1 << bit)) & 0xff;
           } else {
             this.ppiPortC = (this.ppiPortC & ~(1 << bit)) & 0xff;
+          }
+          if (bit === 7) {
+            const nextBit7 = (this.ppiPortC >> 7) & 1;
+            if (nextBit7 !== prevBit7) {
+              const stepOff = this.z80RasterSliceActive
+                ? Math.max(0, this.z80.stepCount - this.z80RasterSliceStartStep)
+                : undefined;
+              this.audio.recordPpiSpeakerBit(nextBit7, stepOff);
+            }
           }
         } else {
           this.ppiControl = v;
@@ -5690,15 +5901,74 @@ export class BasicInterpreter {
     cpu.write8((dta + 31) & 0xffff, (size >> 24) & 0xff);
   }
 
-  private handleBdosCall(cpu: Z80Cpu): 'handled' | 'return_to_host' {
+  private handleBdosCall(cpu: Z80Cpu): 'handled' | 'return_to_host' | 'wait' {
     const fn = cpu.c & 0xff;
     switch (fn) {
       case 0x00: // TERM0: program terminate
+        this.comProgramRunning = false;
         return 'return_to_host';
+      case 0x01: { // CONIN: wait for key, echo to console, return in A & L
+        if (this.inkeyQueue.length === 0) {
+          if (this.breakPressed || this.status === 'STOPPED') {
+            this.waitingForBlockingKey = false;
+            cpu.a = 0;
+            cpu.l = 0;
+            return 'handled';
+          }
+          this.waitingForBlockingKey = true;
+          return 'wait';
+        }
+        this.waitingForBlockingKey = false;
+        const ch = this.inkeyQueue.shift();
+        const code = ch ? toMsxCharCode(ch) & 0xff : 0;
+        if (code === 0x07) this.audio.playBeep();
+        else if (code >= 0x20 || code === 0x0d || code === 0x0a || code === 0x08) {
+          this.display.putCharCode(code);
+        }
+        cpu.a = code;
+        cpu.l = code;
+        return 'handled';
+      }
       case 0x02: // CONOUT: E = char
         if (cpu.e === 0x07) this.audio.playBeep();
         else this.display.putCharCode(cpu.e);
         return 'handled';
+      case 0x06: { // DIRIO: E = 0xFF -> non-blocking key read, else output E
+        if ((cpu.e & 0xff) === 0xff) {
+          if (this.inkeyQueue.length > 0) {
+            const ch = this.inkeyQueue.shift();
+            const code = ch ? toMsxCharCode(ch) & 0xff : 0;
+            cpu.a = code;
+            cpu.l = code;
+          } else {
+            cpu.a = 0;
+            cpu.l = 0;
+          }
+        } else {
+          if (cpu.e === 0x07) this.audio.playBeep();
+          else this.display.putCharCode(cpu.e);
+        }
+        return 'handled';
+      }
+      case 0x07: // DIRIN: direct console input without echo
+      case 0x08: { // INNOE: console input without echo
+        if (this.inkeyQueue.length === 0) {
+          if (this.breakPressed || this.status === 'STOPPED') {
+            this.waitingForBlockingKey = false;
+            cpu.a = 0;
+            cpu.l = 0;
+            return 'handled';
+          }
+          this.waitingForBlockingKey = true;
+          return 'wait';
+        }
+        this.waitingForBlockingKey = false;
+        const ch = this.inkeyQueue.shift();
+        const code = ch ? toMsxCharCode(ch) & 0xff : 0;
+        cpu.a = code;
+        cpu.l = code;
+        return 'handled';
+      }
       case 0x09: { // STROUT: DE = '$'-terminated string
         let p = cpu.de & 0xffff;
         for (let i = 0; i < 512; i++) {
@@ -5707,6 +5977,12 @@ export class BasicInterpreter {
           this.display.putCharCode(ch);
           p = (p + 1) & 0xffff;
         }
+        return 'handled';
+      }
+      case 0x0b: { // CONST: console status -> A = L = 0xFF if key ready else 0x00
+        const ready = this.inkeyQueue.length > 0 ? 0xff : 0x00;
+        cpu.a = ready;
+        cpu.l = ready;
         return 'handled';
       }
       case 0x0e: // SELDSK: E = drive -> A = number of drives
@@ -5961,8 +6237,13 @@ export class BasicInterpreter {
   private handleSystemCall(
     addr: number,
     cpu: Z80Cpu
-  ): 'handled' | 'unhandled' | 'return_to_host' | 'pass' {
+  ): 'handled' | 'unhandled' | 'return_to_host' | 'wait' | 'pass' {
     const a16 = addr & 0xffff;
+    // MSX-DOS .COM warm boot at &H0000 terminates cleanly back to host
+    if (this.comProgramRunning && a16 === 0x0000) {
+      this.comProgramRunning = false;
+      return 'return_to_host';
+    }
     // Return trampoline for CALSLT/CALLF into Page 0/1/2 RAM: restore previous slot configuration
     if (a16 === 0xfffc && this.interSlotReturnStack.length > 0) {
       const saved = this.interSlotReturnStack.pop()!;
@@ -5973,7 +6254,7 @@ export class BasicInterpreter {
     // Disk-BASIC BDOS vector (&HF37D) or MSX-DOS BDOS (&H0005)
     if (
       (a16 === 0xf37d && this.ram[0xf37d] === 0xc3 && this.ram[0xf37e] === 0x05 && this.ram[0xf37f] === 0x00) ||
-      (a16 === 0x0005 && ((this.primarySlotReg & 0x03) === 0 || this.page0Ram[0x0005] === 0x00))
+      (a16 === 0x0005 && (this.comProgramRunning || (this.primarySlotReg & 0x03) === 0 || this.page0Ram[0x0005] === 0x00))
     ) {
       return this.handleBdosCall(cpu);
     }
@@ -5981,6 +6262,9 @@ export class BasicInterpreter {
     // instead of NOP-sliding 16KB into BASIC RAM (&H8000) and re-entering the loaded binary!
     if (a16 >= 0x4000 && a16 < 0x8000) {
       const p1Slot = (this.primarySlotReg >> 2) & 0x03;
+      if (p1Slot === 2 && this.isCartRomAddr(a16)) {
+        return 'pass';
+      }
       if (p1Slot === 1 || p1Slot === 2 || (p1Slot === 0 && !this.page1RamBloaded && this.ram[a16] === 0x00)) {
         return this.handlePage1RomCall(a16, p1Slot, cpu);
       }
@@ -5996,7 +6280,7 @@ export class BasicInterpreter {
   ): void {
     const target = targetAddr & 0xffff;
     const primary = slot & 0x03;
-    if (target < 0x4000 && primary !== 3) {
+    if (target < 0x4000 && primary !== 3 && !(primary === 2 && this.isCartRomAddr(target))) {
       if (this.interSlotCallDepth >= 4) {
         this.debugLog.warn('BIOS', `${caller} 再帰呼出上限: ${hex16(target)} (slot=${hex8(slot)})`, {
           pc: target,
@@ -6102,15 +6386,15 @@ export class BasicInterpreter {
       }
       return;
     }
-    if (target >= 0x4000 && target < 0x8000 && primary !== 3) {
+    if (target >= 0x4000 && target < 0x8000 && primary !== 3 && !(primary === 2 && this.isCartRomAddr(target))) {
       const res = this.handlePage1RomCall(target, primary, cpu);
       if (res === 'return_to_host') {
         cpu.push16(0xfffe);
       }
       return;
     }
-    // Target is in RAM (Page 0/1/2 Slot 3, or Page 3): switch target page slot and push
-    // a return trampoline (0xFFFC) so RET restores the caller's slot mapping before returning.
+    // Target is in RAM (Page 0/1/2 Slot 3, or Page 3) or mounted Cartridge ROM (Slot 2):
+    // switch target page slot and push a return trampoline (0xFFFC) so RET restores the caller's slot mapping.
     const page = (target >> 14) & 0x03;
     if (page < 3 && this.interSlotReturnStack.length < 16) {
       this.interSlotReturnStack.push({
@@ -6156,6 +6440,8 @@ export class BasicInterpreter {
             cpu.a = this.readMapperSegment(this.mapperRegs[0], target);
           } else if (primary === 0 || cpu.a === this.ram[0xfaf8]) {
             cpu.a = this.readBiosRomByte(target);
+          } else if (primary === 2 && this.isCartRomAddr(target)) {
+            cpu.a = this.cartRom![target];
           } else {
             cpu.a = 0xff;
           }
@@ -6167,12 +6453,17 @@ export class BasicInterpreter {
           } else if (primary === 1) {
             cpu.a = this.readMusicRomByte(target);
           } else if (primary === 2) {
-            cpu.a = this.readDiskRomByte(target);
+            cpu.a = this.isCartRomAddr(target) ? this.cartRom![target] : this.readDiskRomByte(target);
           } else {
             cpu.a = 0xff;
           }
         } else if (target < 0xc000) {
-          cpu.a = primary === 3 ? this.readMapperSegment(this.mapperRegs[2], target - 0x8000) : 0xff;
+          cpu.a =
+            primary === 3
+              ? this.readMapperSegment(this.mapperRegs[2], target - 0x8000)
+              : primary === 2 && this.isCartRomAddr(target)
+                ? this.cartRom![target]
+                : 0xff;
         } else {
           cpu.a = this.readMapperSegment(this.mapperRegs[3], target - 0xc000);
         }
@@ -6273,9 +6564,15 @@ export class BasicInterpreter {
       case 0x0132: // CHGCAP: A = 0 (CAPS LED off) / non-zero (on)
         this.ppiPortC = cpu.a === 0 ? this.ppiPortC & ~0x40 : this.ppiPortC | 0x40;
         return true;
-      case 0x0135: // CHGSND: A = 0 (key click off) / non-zero (on)
-        this.ppiPortC = cpu.a === 0 ? this.ppiPortC & ~0x80 : this.ppiPortC | 0x80;
+      case 0x0135: { // CHGSND: A = 0 (key click off) / non-zero (on)
+        const nextBit7 = cpu.a === 0 ? 0 : 1;
+        this.ppiPortC = nextBit7 === 0 ? this.ppiPortC & ~0x80 : this.ppiPortC | 0x80;
+        const stepOff = this.z80RasterSliceActive
+          ? Math.max(0, this.z80.stepCount - this.z80RasterSliceStartStep)
+          : undefined;
+        this.audio.recordPpiSpeakerBit(nextBit7, stepOff);
         return true;
+      }
       case 0x0138: // RSLREG: read primary slot register (&HA8)
         cpu.a = this.primarySlotReg & 0xff;
         return true;
@@ -6283,7 +6580,7 @@ export class BasicInterpreter {
         this.primarySlotReg = cpu.a & 0xff;
         return true;
       case 0x0041: { // DISSCR: clear bit 6 (BL) of RG1SAV and write to VDP R#1
-        const curR1 = this.display.getVdp(1) || this.ram[0xf3e0];
+        const curR1 = this.ram[0xf3e0] || this.display.getVdp(1);
         const r1 = (curR1 & ~0x40) & 0xff;
         this.display.setVdp(1, r1);
         this.ram[0xf3e0] = r1;
@@ -6295,7 +6592,7 @@ export class BasicInterpreter {
         return true;
       }
       case 0x0044: { // ENASCR: set bit 6 (BL) of RG1SAV and write to VDP R#1
-        const curR1 = this.display.getVdp(1) || this.ram[0xf3e0];
+        const curR1 = this.ram[0xf3e0] || this.display.getVdp(1);
         const r1 = (curR1 | 0x40) & 0xff;
         this.display.setVdp(1, r1);
         this.ram[0xf3e0] = r1;
@@ -6306,53 +6603,83 @@ export class BasicInterpreter {
         });
         return true;
       }
-      case 0x0047: // WRTVDP: B = data, C = register
+      case 0x0047: { // WRTVDP: B = data, C = register (mask bit 7/6 as real BIOS ORs 0x80 for port 0x99)
+        const vdpReg = cpu.c & 0x3f;
         this.flushVramWriteSummary();
-        this.display.setVdp(cpu.c, cpu.b);
-        this.syncSingleVdpRegToRam(cpu.c);
-        this.debugLog.info('VDP', `WRTVDP R#${cpu.c} = ${hex8(cpu.b)}`, {
+        this.display.resetVdpLatch();
+        this.display.setVdp(vdpReg, cpu.b);
+        this.syncSingleVdpRegToRam(vdpReg);
+        cpu.iff1 = true;
+        cpu.iff2 = true;
+        this.debugLog.info('VDP', `WRTVDP R#${vdpReg} = ${hex8(cpu.b)}`, {
           pc: a16,
           step: cpu.stepCount,
-          dedupeKey: `bios-wrtvdp|${cpu.c}|${cpu.b}`,
+          dedupeKey: `bios-wrtvdp|${vdpReg}|${cpu.b}`,
         });
         return true;
-      case 0x004a: // RDVRM: HL = VRAM addr -> A = data
-        cpu.a = this.display.vpeek(cpu.hl);
+      }
+      case 0x004a: { // RDVRM: HL = VRAM addr -> A = data
+        const addr = this.display.screenMode < 5 ? cpu.hl & 0x3fff : cpu.hl & 0xffff;
+        this.display.setVdpReadAddr(addr, true);
+        cpu.a = this.display.readVdpData();
+        cpu.iff1 = true;
+        cpu.iff2 = true;
         cpu.extraBiosSteps += 12;
         return true;
+      }
       case 0x004d: // WRTVRM: HL = VRAM addr, A = data
-      case 0x07cd: // MSX1 Main ROM internal entry for WRTVRM (&H004D -> JP &H07CD)
+      case 0x07cd: { // MSX1 Main ROM internal entry for WRTVRM (&H004D -> JP &H07CD)
+        const addr = this.display.screenMode < 5 ? cpu.hl & 0x3fff : cpu.hl & 0xffff;
         if (this.biosWrtvrmCount === 0) {
-          this.biosWrtvrmStart = cpu.hl & this.display.getVramAddressMask();
+          this.biosWrtvrmStart = addr;
         }
         this.biosWrtvrmCount++;
-        this.display.vpoke(cpu.hl, cpu.a);
+        this.display.setVdpWriteAddr(addr, true);
+        this.display.writeVdpData(cpu.a);
+        cpu.iff1 = true;
+        cpu.iff2 = true;
         cpu.extraBiosSteps += 12;
         return true;
-      case 0x0050: // SETRD: HL = VRAM addr
+      }
+      case 0x0050: { // SETRD: HL = VRAM addr
         this.flushVramWriteSummary();
-        this.display.setVdpReadAddr(cpu.hl, true);
+        const addr = this.display.screenMode < 5 ? cpu.hl & 0x3fff : cpu.hl & 0xffff;
+        this.display.setVdpReadAddr(addr, true);
+        cpu.iff1 = true;
+        cpu.iff2 = true;
         return true;
-      case 0x0053: // SETWRT: HL = VRAM addr
+      }
+      case 0x0053: { // SETWRT: HL = VRAM addr
         this.flushVramWriteSummary();
-        this.display.setVdpWriteAddr(cpu.hl, true);
+        const addr = this.display.screenMode < 5 ? cpu.hl & 0x3fff : cpu.hl & 0xffff;
+        this.display.setVdpWriteAddr(addr, true);
+        cpu.iff1 = true;
+        cpu.iff2 = true;
         return true;
+      }
       case 0x0056: // FILVRM: HL = VRAM start, BC = len, A = value
       case 0x016b: { // BIGFIL: HL = VRAM start (with ACPAGE A16 bank bit), BC = len, A = value
         this.flushVramWriteSummary();
-        const fillAddr =
-          a16 === 0x016b ? this.getActiveVramBankBit() | (cpu.hl & 0xffff) : cpu.hl & 0xffff;
-        const fillLen = cpu.bc & 0xffff;
-        this.display.fillVram(fillAddr, fillLen, cpu.a);
+        const isBigFil = a16 === 0x016b;
+        const use16Kb = !isBigFil && this.display.screenMode < 5;
+        const fillAddr = isBigFil
+          ? this.getActiveVramBankBit() | (cpu.hl & 0xffff)
+          : use16Kb
+            ? cpu.hl & 0x3fff
+            : cpu.hl & 0xffff;
+        const fillLen = (cpu.bc & 0xffff) || 0x10000;
+        this.display.fillVram(fillAddr, fillLen, cpu.a, use16Kb);
         cpu.bc = 0;
+        cpu.iff1 = true;
+        cpu.iff2 = true;
         cpu.extraBiosSteps += Math.min(2000, fillLen * 3);
         this.debugLog.info(
           'VRAM',
-          `${a16 === 0x016b ? 'BIGFIL' : 'FILVRM'} VRAM ${hex16(cpu.hl)}, 値=${hex8(cpu.a)} (${fillLen}B)`,
+          `${isBigFil ? 'BIGFIL' : 'FILVRM'} VRAM ${hex16(fillAddr)}, 値=${hex8(cpu.a)} (${fillLen}B)`,
           {
             pc: a16,
             step: cpu.stepCount,
-            dedupeKey: `bios-filvrm|${a16}|${cpu.hl}|${cpu.a}|${fillLen}`,
+            dedupeKey: `bios-filvrm|${a16}|${fillAddr}|${cpu.a}|${fillLen}`,
           }
         );
         return true;
@@ -6360,41 +6687,53 @@ export class BasicInterpreter {
       case 0x016e: // NSETRD: HL = A0..A15, A bit 0 = A16
         this.flushVramWriteSummary();
         this.display.setVdpReadAddr(((cpu.a & 0x01) << 16) | (cpu.hl & 0xffff), true);
+        cpu.iff1 = true;
+        cpu.iff2 = true;
         return true;
       case 0x0171: // NSTWRT: HL = A0..A15, A bit 0 = A16
         this.flushVramWriteSummary();
         this.display.setVdpWriteAddr(((cpu.a & 0x01) << 16) | (cpu.hl & 0xffff), true);
+        cpu.iff1 = true;
+        cpu.iff2 = true;
         return true;
       case 0x0174: { // NRDVRM: HL = A0..A15, ACPAGE(&HFAF6) A16 bank bit -> A = data
         const high = this.getActiveVramBankBit();
         cpu.a = this.display.vpeek128(high | (cpu.hl & 0xffff));
+        cpu.iff1 = true;
+        cpu.iff2 = true;
         cpu.extraBiosSteps += 12;
         return true;
       }
       case 0x0177: { // NWRVRM: HL = A0..A15, ACPAGE(&HFAF6) A16 bank bit, A = data
         const high = this.getActiveVramBankBit();
         this.display.vpoke128(high | (cpu.hl & 0xffff), cpu.a);
+        cpu.iff1 = true;
+        cpu.iff2 = true;
         cpu.extraBiosSteps += 12;
         return true;
       }
       case 0x0059: { // LDIRMV: HL = VRAM src, DE = RAM dst, BC = len
         this.flushVramWriteSummary();
-        const len = cpu.bc & 0xffff;
-        const srcVram = cpu.hl & 0xffff;
+        const len = (cpu.bc & 0xffff) || 0x10000;
+        const use16Kb = this.display.screenMode < 5;
+        const srcVram = use16Kb ? cpu.hl & 0x3fff : cpu.hl & 0xffff;
         const dstRam = cpu.de & 0xffff;
-        const defaultHighRam = this.mapperRegs[2] === 1 && this.mapperRegs[3] === 0;
+        const p2IsRam = ((this.primarySlotReg >> 4) & 0x03) === 3;
+        const defaultHighRam = p2IsRam && this.mapperRegs[2] === 1 && this.mapperRegs[3] === 0;
         if (!defaultHighRam || dstRam < 0x8000 || ((dstRam + len) & 0xffff) < dstRam) {
           const tmp = new Uint8Array(len);
-          this.display.readVramBlock(srcVram, tmp, 0, len);
+          this.display.readVramBlock(srcVram, tmp, 0, len, use16Kb);
           for (let i = 0; i < len; i++) {
             cpu.write8((dstRam + i) & 0xffff, tmp[i]);
           }
         } else {
-          this.display.readVramBlock(srcVram, this.ram, dstRam, len);
+          this.display.readVramBlock(srcVram, this.ram, dstRam, len, use16Kb);
         }
-        cpu.hl = (srcVram + len) & 0xffff;
+        // Authentic MSX BIOS LDIRMV preserves HL (VRAM start) and advances DE (RAM dest) by len
         cpu.de = (dstRam + len) & 0xffff;
         cpu.bc = 0;
+        cpu.iff1 = true;
+        cpu.iff2 = true;
         cpu.extraBiosSteps += Math.min(2000, len * 3);
         this.debugLog.info(
           'VRAM',
@@ -6409,22 +6748,26 @@ export class BasicInterpreter {
       }
       case 0x005c: { // LDIRVM: HL = RAM src, DE = VRAM dst, BC = len
         this.flushVramWriteSummary();
-        const len = cpu.bc & 0xffff;
+        const len = (cpu.bc & 0xffff) || 0x10000;
         const srcRam = cpu.hl & 0xffff;
-        const dstVram = cpu.de & 0xffff;
-        const defaultHighRam = this.mapperRegs[2] === 1 && this.mapperRegs[3] === 0;
+        const use16Kb = this.display.screenMode < 5;
+        const dstVram = use16Kb ? cpu.de & 0x3fff : cpu.de & 0xffff;
+        const p2IsRam = ((this.primarySlotReg >> 4) & 0x03) === 3;
+        const defaultHighRam = p2IsRam && this.mapperRegs[2] === 1 && this.mapperRegs[3] === 0;
         if (!defaultHighRam || srcRam < 0x8000 || ((srcRam + len) & 0xffff) < srcRam) {
           const tmp = new Uint8Array(len);
           for (let i = 0; i < len; i++) {
             tmp[i] = cpu.read8((srcRam + i) & 0xffff);
           }
-          this.display.writeVramBlock(dstVram, tmp, 0, len);
+          this.display.writeVramBlock(dstVram, tmp, 0, len, use16Kb);
         } else {
-          this.display.writeVramBlock(dstVram, this.ram, srcRam, len);
+          this.display.writeVramBlock(dstVram, this.ram, srcRam, len, use16Kb);
         }
+        // Authentic MSX BIOS LDIRVM advances HL (RAM src) by len and preserves DE (VRAM dest)
         cpu.hl = (srcRam + len) & 0xffff;
-        cpu.de = (dstVram + len) & 0xffff;
         cpu.bc = 0;
+        cpu.iff1 = true;
+        cpu.iff2 = true;
         cpu.extraBiosSteps += Math.min(2000, len * 3);
         this.debugLog.info(
           'VRAM',
@@ -6534,9 +6877,13 @@ export class BasicInterpreter {
         this.initPsgWorkArea();
         this.audio.silencePsg();
         return true;
-      case 0x0093: // WRTPSG: A = reg, E = data
-        this.audio.setPsgRegister(cpu.a, cpu.e);
+      case 0x0093: { // WRTPSG: A = reg, E = data
+        const stepOff = this.z80RasterSliceActive
+          ? Math.max(0, this.z80.stepCount - this.z80RasterSliceStartStep)
+          : undefined;
+        this.audio.setPsgRegister(cpu.a, cpu.e, stepOff);
         return true;
+      }
       case 0x0096: // RDPSG: A = reg -> A = data
         cpu.a =
           (cpu.a & 0x0f) === 14
@@ -6651,8 +6998,14 @@ export class BasicInterpreter {
       case 0x0156: // KILBUF: clear keyboard buffer
         this.inkeyQueue = [];
         return true;
-      case 0x015c: // SUBROM: call Sub-ROM routine at IX
-      case 0x015f: // EXTROM: call Sub-ROM routine at IX
+      case 0x015c: { // SUBROM: call Sub-ROM routine at IX, then POP IX (caller pushes IX before CALL &H015C)
+        this.dispatchInterSlotCall(cpu.ix & 0xffff, this.ram[0xfaf8] || 0x01, cpu, 'CALSLT');
+        const retAddr = cpu.pop16();
+        cpu.ix = cpu.pop16();
+        cpu.push16(retAddr);
+        return true;
+      }
+      case 0x015f: // EXTROM: call Sub-ROM routine at IX (preserves stack)
         this.dispatchInterSlotCall(cpu.ix & 0xffff, this.ram[0xfaf8] || 0x01, cpu, 'CALSLT');
         return true;
       default:
@@ -7106,8 +7459,17 @@ export class BasicInterpreter {
       return;
     }
 
-    const filename = normalizeBinFilename(rawName) || upperRaw;
-    const resolved = this.resolveVirtualTextFile(rawName, ['.DAT', '.TXT']);
+    let resolvedRawName = rawName;
+    if (/^CAS:$/i.test(upperRaw)) {
+      const casCandidate =
+        this.listBinFiles().find((f) => f.fileKind === 'data' || f.fileKind === 'text') ??
+        this.listBinFiles().find((f) => f.fileKind === 'bas');
+      if (casCandidate) {
+        resolvedRawName = casCandidate.name;
+      }
+    }
+    const filename = normalizeBinFilename(resolvedRawName) || upperRaw;
+    const resolved = this.resolveVirtualTextFile(resolvedRawName, ['.DAT', '.TXT', '.BAS']);
     const effectiveName = resolved?.resolvedName ?? filename;
     const existing = resolved?.content ?? '';
 
@@ -7151,8 +7513,16 @@ export class BasicInterpreter {
     }
   ): boolean {
     const cmdLabel = opts?.cmdLabel ?? (autoRun ? 'RUN' : 'LOAD');
-    const normalizedName = normalizeBinFilename(rawFilename) || rawFilename.trim().toUpperCase();
-    const resolved = this.resolveVirtualTextFile(rawFilename, ['.BAS', '.LDR', '.TXT']);
+    let targetRaw = rawFilename;
+    const trimmedRaw = rawFilename.trim();
+    if (!trimmedRaw || /^CAS:$/i.test(trimmedRaw)) {
+      const firstBas = this.listBinFiles().find((f) => f.fileKind === 'bas');
+      if (firstBas) {
+        targetRaw = firstBas.name;
+      }
+    }
+    const normalizedName = normalizeBinFilename(targetRaw) || targetRaw.trim().toUpperCase();
+    const resolved = this.resolveVirtualTextFile(targetRaw, ['.BAS', '.LDR', '.TXT']);
     if (!resolved) {
       this.debugLog.error(
         'DISK',
@@ -7276,6 +7646,24 @@ export class BasicInterpreter {
     const autoRun = args.slice(1).some((a) => a.trim().toUpperCase() === 'R');
     return this.loadChainedBasicProgram(rawFilename, autoRun, {
       cmdLabel: autoRun ? 'LOAD ,R' : 'LOAD',
+    });
+  }
+
+  private execCload(rest: string): boolean {
+    const trimmed = rest.trim();
+    // CLOAD? verifies cassette against memory; treat as no-op
+    if (trimmed.startsWith('?')) {
+      return false;
+    }
+    let rawFilename = 'CAS:';
+    if (trimmed) {
+      const args = this.splitTopLevelArgs(trimmed);
+      if (args[0]?.trim()) {
+        rawFilename = String(this.evalExpr(args[0]));
+      }
+    }
+    return this.loadChainedBasicProgram(rawFilename, false, {
+      cmdLabel: 'CLOAD',
     });
   }
 
@@ -10480,5 +10868,82 @@ export class BasicInterpreter {
     idx = scan('afterConcat');
     if (idx >= 0) return idx;
     return scan('anyConcat');
+  }
+
+  public exportStateSnapshot(): InterpreterStateSnapshot {
+    return {
+      ramB64: uint8ToBase64(this.ram),
+      page0RamB64: uint8ToBase64(this.page0Ram),
+      page1RamB64: uint8ToBase64(this.page1Ram),
+      page1RamBloaded: this.page1RamBloaded,
+      primarySlotReg: this.primarySlotReg,
+      secondarySlotRegs: Array.from(this.secondarySlotRegs),
+      mapperRegs: Array.from(this.mapperRegs),
+      bdosDtaAddr: this.bdosDtaAddr,
+      cartRomName: this.cartRomName,
+      cartRomStartAddr: this.cartRomStartAddr,
+      cartRomEndAddr: this.cartRomEndAddr,
+      cartRomB64: this.cartRom ? uint8ToBase64(this.cartRom) : null,
+      comProgramRunning: this.comProgramRunning,
+      cpu: this.z80.exportState(),
+      activeZ80Label: this.activeZ80Task?.callerLabel ?? null,
+      activeZ80Kind: this.activeZ80Task?.mode ?? null,
+    };
+  }
+
+  public importStateSnapshot(snap: InterpreterStateSnapshot): void {
+    this.stop();
+    const ramBytes = base64ToUint8(snap.ramB64);
+    this.ram.fill(0);
+    this.ram.set(ramBytes.subarray(0, this.ram.length));
+
+    const p0Bytes = base64ToUint8(snap.page0RamB64);
+    this.page0Ram.fill(0);
+    this.page0Ram.set(p0Bytes.subarray(0, this.page0Ram.length));
+
+    const p1Bytes = base64ToUint8(snap.page1RamB64);
+    this.page1Ram.fill(0);
+    this.page1Ram.set(p1Bytes.subarray(0, this.page1Ram.length));
+
+    this.page1RamBloaded = Boolean(snap.page1RamBloaded);
+    this.primarySlotReg = snap.primarySlotReg & 0xff;
+    if (Array.isArray(snap.secondarySlotRegs)) {
+      for (let i = 0; i < Math.min(4, snap.secondarySlotRegs.length); i++) {
+        this.secondarySlotRegs[i] = snap.secondarySlotRegs[i] & 0xff;
+      }
+    }
+    if (Array.isArray(snap.mapperRegs)) {
+      for (let i = 0; i < Math.min(4, snap.mapperRegs.length); i++) {
+        this.mapperRegs[i] = snap.mapperRegs[i] & 0xff;
+      }
+    }
+    this.bdosDtaAddr = (snap.bdosDtaAddr ?? 0x0080) & 0xffff;
+    this.cartRomName = snap.cartRomName ?? null;
+    this.cartRomStartAddr = (snap.cartRomStartAddr ?? 0x4000) & 0xffff;
+    this.cartRomEndAddr = (snap.cartRomEndAddr ?? 0x7fff) & 0xffff;
+    this.cartRom = snap.cartRomB64 ? base64ToUint8(snap.cartRomB64) : null;
+    this.comProgramRunning = Boolean(snap.comProgramRunning);
+
+    if (snap.cpu) {
+      this.z80.importState(snap.cpu);
+    }
+
+    if (snap.activeZ80Label) {
+      this.activeZ80Task = {
+        addr: this.z80.pc,
+        arg16: 0,
+        callerLabel: snap.activeZ80Label,
+        totalSteps: 0,
+        frames: 0,
+        loggedStall: false,
+        mode: snap.activeZ80Kind ?? 'stmt',
+      };
+      this.status = 'RUNNING';
+      this.callbacks.onStatusChange('RUNNING', null);
+    } else {
+      this.activeZ80Task = null;
+      this.status = 'READY';
+      this.callbacks.onStatusChange('READY', null);
+    }
   }
 }

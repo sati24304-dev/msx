@@ -105,6 +105,12 @@ interface OpllVoice {
 // YM2413 (OPLL) frequency multiplier table for MULT register field (0..15)
 const OPLL_MULT_TABLE = [0.5, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 10, 12, 12, 15, 15];
 
+// AY-3-8910 4-bit logarithmic DAC amplitude table (0..15) for PSG pseudo-PCM voice playback
+const PSG_DAC_LEVELS = [
+  0.0, 0.0137, 0.0205, 0.0291, 0.0423, 0.0618, 0.0847, 0.1369,
+  0.1691, 0.2647, 0.3527, 0.4499, 0.5704, 0.6873, 0.8482, 1.0,
+];
+
 export class RetroAudio {
   private ctx: AudioContext | null = null;
   private masterGain: GainNode | null = null;
@@ -139,6 +145,20 @@ export class RetroAudio {
   private psgNoiseFilter: BiquadFilterNode | null = null;
   private psgNoiseGain: GainNode | null = null;
   private psgEnvStartTimeSec = 0;
+
+  // Z80 frame-synced PCM capture for AY-3-8910 4-bit DAC (R#8..R#10) & 8255 PPI Port C bit 7 (1-bit speaker)
+  private pcmFrameActive = false;
+  private pcmFrameBudget = 5000;
+  private pcmEventsStep: number[] = [];
+  private pcmEventsVal: number[] = [];
+  private pcmLastDacLevel = 0;
+  private pcmDcFilterX = 0;
+  private pcmDcFilterY = 0;
+  private pcmPlayCursorSec = 0;
+  private pcmActiveTailFrames = 0;
+  private pcmDeferredPsgUpdate = false;
+  private ppiSpeakerBit = 0;
+  private pcmSources = new Set<AudioBufferSourceNode>();
 
   // YM2413 / MSX-MUSIC (OPLL) register emulation for I/O ports &H7C (addr) / &H7D (data)
   private opllRegs = new Uint8Array(64);
@@ -264,8 +284,9 @@ export class RetroAudio {
     this.syncBgmPlayback();
 
     if (!this.soundEnabled) {
-      // Immediately silence all active transient sounds (BEEP, MML notes, UI SFX)
+      // Immediately silence all active transient sounds (BEEP, MML notes, UI SFX, PCM)
       this.stopBeep();
+      this.stopPcmStreams();
       for (const node of Array.from(this.activeOneShotNodes)) {
         node.stopNow();
       }
@@ -828,6 +849,7 @@ export class RetroAudio {
     this.mmlQueueEndMs = 0;
 
     this.stopBeep();
+    this.stopPcmStreams();
     for (const node of Array.from(this.activeOneShotNodes)) {
       node.stopNow();
     }
@@ -1220,10 +1242,154 @@ export class RetroAudio {
     }
   }
 
+  private stopPcmStreams(): void {
+    this.pcmActiveTailFrames = 0;
+    this.pcmPlayCursorSec = 0;
+    this.pcmDcFilterX = 0;
+    this.pcmDcFilterY = 0;
+    for (const src of Array.from(this.pcmSources)) {
+      try {
+        src.stop();
+      } catch {
+        // Ignore already-stopped source
+      }
+      try {
+        src.disconnect();
+      } catch {
+        // Ignore
+      }
+    }
+    this.pcmSources.clear();
+  }
+
+  private computeCurrentPcmLevel(): number {
+    const mixer = this.psgRegs[7];
+    let psgSum = 0;
+    for (let ch = 0; ch < 3; ch++) {
+      const volReg = this.psgRegs[8 + ch];
+      if ((volReg & 0x10) !== 0) continue; // Hardware envelope mode, not direct 4-bit DAC
+      const toneOff = (mixer & (1 << ch)) !== 0;
+      const noiseOff = (mixer & (1 << (3 + ch))) !== 0;
+      const period = this.psgRegs[ch * 2] | ((this.psgRegs[ch * 2 + 1] & 0x0f) << 8);
+      if ((toneOff && noiseOff) || period <= 1) {
+        psgSum += PSG_DAC_LEVELS[volReg & 0x0f];
+      }
+    }
+    return psgSum * 0.24 + (this.ppiSpeakerBit ? 0.24 : 0);
+  }
+
+  public beginZ80PcmFrame(stepBudget: number): void {
+    this.pcmFrameActive = true;
+    this.pcmFrameBudget = Math.max(1, stepBudget);
+    this.pcmEventsStep.length = 0;
+    this.pcmEventsVal.length = 0;
+    this.pcmDeferredPsgUpdate = false;
+  }
+
+  public recordPpiSpeakerBit(bit: number, stepOffset?: number): void {
+    const nextBit = bit ? 1 : 0;
+    if (nextBit === this.ppiSpeakerBit) return;
+    this.ppiSpeakerBit = nextBit;
+    const level = this.computeCurrentPcmLevel();
+    if (this.pcmFrameActive && stepOffset !== undefined) {
+      this.pcmEventsStep.push(Math.max(0, stepOffset));
+      this.pcmEventsVal.push(level);
+    }
+  }
+
+  public endZ80PcmFrame(elapsedSteps: number): void {
+    this.pcmFrameActive = false;
+    if (this.pcmDeferredPsgUpdate) {
+      this.pcmDeferredPsgUpdate = false;
+      this.updatePsgOutput();
+    }
+
+    const count = this.pcmEventsStep.length;
+    if (count >= 2) {
+      this.pcmActiveTailFrames = 3;
+    } else if (count === 0) {
+      if (this.pcmActiveTailFrames === 0) {
+        this.pcmLastDacLevel = this.computeCurrentPcmLevel();
+        return;
+      }
+      this.pcmActiveTailFrames--;
+    } else if (this.pcmActiveTailFrames === 0) {
+      // Single transition (e.g. a single PPI key click or first DAC step): render 1 frame + 1 tail frame
+      this.pcmActiveTailFrames = 1;
+    }
+
+    const startLevel = this.pcmLastDacLevel;
+    const endLevel = count > 0 ? this.pcmEventsVal[count - 1] : this.computeCurrentPcmLevel();
+    this.pcmLastDacLevel = endLevel;
+
+    if (!this.ctx || !this.unlocked || !this.soundEnabled || this.programAudioPaused) {
+      return;
+    }
+    const masterOut = this.ensureMasterGain();
+    if (!masterOut) return;
+    if (this.ctx.state === 'suspended') {
+      void this.ctx.resume().catch(() => {});
+      return;
+    }
+
+    try {
+      const sampleRate = this.ctx.sampleRate || 44100;
+      const frameDurSec = 1 / 60;
+      const numSamples = Math.max(64, Math.round(sampleRate * frameDurSec));
+      const buf = this.ctx.createBuffer(1, numSamples, sampleRate);
+      const out = buf.getChannelData(0);
+      const spanSteps = Math.max(1, this.pcmFrameBudget, elapsedSteps);
+
+      let evIdx = 0;
+      let curLevel = startLevel;
+      let dcX = this.pcmDcFilterX;
+      let dcY = this.pcmDcFilterY;
+      // 1-pole DC-blocking high-pass filter (~35Hz at 44.1kHz) to remove DC offset without losing voice clarity
+      const hpR = 0.995;
+
+      for (let i = 0; i < numSamples; i++) {
+        const curStep = (i / numSamples) * spanSteps;
+        while (evIdx < count && this.pcmEventsStep[evIdx] <= curStep) {
+          curLevel = this.pcmEventsVal[evIdx];
+          evIdx++;
+        }
+        const y = curLevel - dcX + hpR * dcY;
+        dcX = curLevel;
+        dcY = y;
+        out[i] = y > 0.85 ? 0.85 : y < -0.85 ? -0.85 : y;
+      }
+      this.pcmDcFilterX = dcX;
+      this.pcmDcFilterY = dcY;
+
+      const src = this.ctx.createBufferSource();
+      src.buffer = buf;
+      src.connect(masterOut);
+      const now = this.ctx.currentTime;
+      if (this.pcmPlayCursorSec < now + 0.004 || this.pcmPlayCursorSec > now + 0.16) {
+        this.pcmPlayCursorSec = now + 0.012;
+      }
+      const startTime = this.pcmPlayCursorSec;
+      this.pcmPlayCursorSec += numSamples / sampleRate;
+
+      this.pcmSources.add(src);
+      src.onended = () => {
+        this.pcmSources.delete(src);
+        try {
+          src.disconnect();
+        } catch {
+          // Ignore
+        }
+      };
+      src.start(startTime);
+    } catch {
+      // Ignore Web Audio scheduling errors
+    }
+  }
+
   /**
    * MSX BASIC SOUND reg, val (AY-3-8910 PSG register write)
    */
-  public setPsgRegister(reg: number, val: number): void {
+  public setPsgRegister(reg: number, val: number, stepOffset?: number): void {
     const r = Math.floor(reg) & 0x0f;
     const v = Math.floor(val) & 0xff;
     this.psgRegs[r] = v;
@@ -1231,6 +1397,24 @@ export class RetroAudio {
       // Writing PSG R#13 immediately retriggers the hardware envelope
       this.psgEnvStartTimeSec = this.ctx.currentTime;
     }
+
+    if (this.pcmFrameActive && stepOffset !== undefined && (r === 7 || (r >= 8 && r <= 10))) {
+      const level = this.computeCurrentPcmLevel();
+      const prevLevel =
+        this.pcmEventsVal.length > 0
+          ? this.pcmEventsVal[this.pcmEventsVal.length - 1]
+          : this.pcmLastDacLevel;
+      if (level !== prevLevel) {
+        this.pcmEventsStep.push(Math.max(0, stepOffset));
+        this.pcmEventsVal.push(level);
+      }
+      // During rapid PCM DAC bursts (>2 transitions in one frame), defer continuous oscillator updates to end-of-frame
+      if (this.pcmEventsStep.length >= 2) {
+        this.pcmDeferredPsgUpdate = true;
+        return;
+      }
+    }
+
     this.updatePsgOutput();
     if (r >= 8 && r <= 10) {
       this.syncBgmPlayback();
@@ -1249,6 +1433,9 @@ export class RetroAudio {
     this.psgRegs[14] = 0xff;
     this.psgRegs[15] = 0x8f;
     this.psgEnvStartTimeSec = 0;
+    this.ppiSpeakerBit = 0;
+    this.pcmLastDacLevel = 0;
+    this.stopPcmStreams();
     this.syncBgmPlayback();
     if (!this.ctx) return;
     const now = this.ctx.currentTime;

@@ -2074,6 +2074,12 @@ body.is-resizing-row * {
   border: 1px solid rgba(155, 136, 255, 0.55);
 }
 
+.bindisk-kind-rom {
+  background: rgba(255, 184, 77, 0.24);
+  color: #ffd98e;
+  border: 1px solid rgba(255, 196, 98, 0.6);
+}
+
 .bindisk-kind-text,
 .bindisk-kind-data {
   background: rgba(62, 228, 255, 0.18);

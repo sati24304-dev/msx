@@ -7,12 +7,24 @@ import {
 
 export type VirtualFileKind = 'bin' | 'bas' | 'text' | 'data';
 
+export type VirtualRomKind = 'rom8' | 'rom16' | 'rom32' | 'rom48' | 'rom64' | 'megarom';
+
 export interface VirtualBinFile {
   name: string;
   relativePath?: string;
   fileKind: VirtualFileKind;
   bytes: Uint8Array;
   hasMsxHeader: boolean;
+  /** True when recognized as an MSX cartridge ROM image (.ROM/.MX1/.MX2 with "AB" header or >64KB MegaROM) */
+  isRom?: boolean;
+  /** True when recognized as an MSX-DOS .COM executable loaded at &H0100 */
+  isCom?: boolean;
+  /** Detected ROM layout category when isRom is true */
+  romKind?: VirtualRomKind;
+  /** True when the ROM requires a MegaROM bank mapper (>64KB or 64KB mapper ROM) */
+  isMegaRom?: boolean;
+  /** File offset where the "AB" cartridge signature was found (0x0000 or 0x4000), or -1 */
+  romHeaderOffset?: number;
   startAddr: number;
   endAddr: number;
   execAddr: number;
@@ -125,7 +137,7 @@ export function classifyVirtualFileKind(
   if (/\.(TXT|DOC|MD|NFO|ME)$/i.test(normalizedName)) return 'text';
   if (
     hasMsxHeader ||
-    /\.(BIN|ROM|SC[0-8A-C]|SR[5-8A-C]|GE[5-8A-C]|GRP|PIC|SPR|CHR|MUS|BGM|MGS|OVL|COM|OBJ|ML)$/i.test(
+    /\.(BIN|ROM|MX1|MX2|SC[0-8A-C]|SR[5-8A-C]|GE[5-8A-C]|GRP|PIC|SPR|CHR|MUS|BGM|MGS|OVL|COM|OBJ|ML)$/i.test(
       normalizedName
     )
   ) {
@@ -213,6 +225,169 @@ export function parseBinFile(
         payloadLength,
       };
     }
+  }
+
+  const isRomExt = /\.(ROM|MX1|MX2)$/i.test(name);
+  if (!isTextExt && isRomExt) {
+    const hasAbAt0 = bytes.length >= 16 && bytes[0] === 0x41 && bytes[1] === 0x42;
+    const hasAbAt4000 =
+      bytes.length >= 0x4010 && bytes[0x4000] === 0x41 && bytes[0x4001] === 0x42;
+
+    if (bytes.length > 0x10000) {
+      const romHeaderOffset = hasAbAt0 ? 0 : hasAbAt4000 ? 0x4000 : -1;
+      const initAddr =
+        romHeaderOffset >= 0
+          ? bytes[romHeaderOffset + 2] | (bytes[romHeaderOffset + 3] << 8)
+          : 0x4000;
+      return {
+        name,
+        relativePath,
+        fileKind: 'bin',
+        bytes,
+        hasMsxHeader: false,
+        isRom: true,
+        romKind: 'megarom',
+        isMegaRom: true,
+        romHeaderOffset,
+        startAddr: 0x4000,
+        endAddr: 0xbfff,
+        execAddr: initAddr || 0x4000,
+        payloadOffset: 0,
+        payloadLength: bytes.length,
+      };
+    }
+
+    if (bytes.length > 0x8000) {
+      // 48KB or 64KB ROM
+      if (hasAbAt4000) {
+        const initAddr = bytes[0x4002] | (bytes[0x4003] << 8);
+        return {
+          name,
+          relativePath,
+          fileKind: 'bin',
+          bytes,
+          hasMsxHeader: false,
+          isRom: true,
+          romKind: bytes.length <= 0xc000 ? 'rom48' : 'rom64',
+          isMegaRom: false,
+          romHeaderOffset: 0x4000,
+          startAddr: 0x0000,
+          endAddr: Math.min(0xffff, bytes.length - 1),
+          execAddr: initAddr || 0x4010,
+          payloadOffset: 0,
+          payloadLength: bytes.length,
+        };
+      }
+      if (hasAbAt0) {
+        const initAddr = bytes[2] | (bytes[3] << 8);
+        if (bytes.length === 0x10000 && initAddr >= 0x4000) {
+          // 64KB ROM with "AB" only at offset 0 and INIT >= 0x4000 is typically a 64KB MegaROM
+          return {
+            name,
+            relativePath,
+            fileKind: 'bin',
+            bytes,
+            hasMsxHeader: false,
+            isRom: true,
+            romKind: 'megarom',
+            isMegaRom: true,
+            romHeaderOffset: 0,
+            startAddr: 0x4000,
+            endAddr: 0xbfff,
+            execAddr: initAddr,
+            payloadOffset: 0,
+            payloadLength: bytes.length,
+          };
+        }
+        return {
+          name,
+          relativePath,
+          fileKind: 'bin',
+          bytes,
+          hasMsxHeader: false,
+          isRom: true,
+          romKind: 'rom48',
+          isMegaRom: false,
+          romHeaderOffset: 0,
+          startAddr: 0x0000,
+          endAddr: Math.min(0xffff, bytes.length - 1),
+          execAddr: initAddr || 0x0010,
+          payloadOffset: 0,
+          payloadLength: bytes.length,
+        };
+      }
+    } else if (hasAbAt0) {
+      // 8KB / 16KB / 32KB standard MSX cartridge ROM with "AB" at file offset 0x0000
+      const initAddr = bytes[2] | (bytes[3] << 8);
+      let startAddr = 0x4000;
+      if (bytes.length <= 0x4000) {
+        if (initAddr >= 0x8000 && initAddr < 0xc000) {
+          startAddr = 0x8000;
+        } else if (initAddr > 0x0000 && initAddr < 0x4000) {
+          startAddr = 0x0000;
+        }
+      } else if (initAddr > 0x0000 && initAddr < 0x4000) {
+        startAddr = 0x0000;
+      }
+      const endAddr = Math.min(0xffff, startAddr + Math.max(0, bytes.length - 1));
+      const romKind: VirtualRomKind =
+        bytes.length <= 0x2000 ? 'rom8' : bytes.length <= 0x4000 ? 'rom16' : 'rom32';
+      return {
+        name,
+        relativePath,
+        fileKind: 'bin',
+        bytes,
+        hasMsxHeader: false,
+        isRom: true,
+        romKind,
+        isMegaRom: false,
+        romHeaderOffset: 0,
+        startAddr,
+        endAddr,
+        execAddr: initAddr || startAddr,
+        payloadOffset: 0,
+        payloadLength: bytes.length,
+      };
+    } else if (hasAbAt4000) {
+      // 32KB cartridge ROM with "AB" header placed in Page 2 (file offset 0x4000 -> memory 0x8000)
+      const initAddr = bytes[0x4002] | (bytes[0x4003] << 8);
+      const startAddr = 0x4000;
+      const endAddr = Math.min(0xffff, startAddr + Math.max(0, bytes.length - 1));
+      return {
+        name,
+        relativePath,
+        fileKind: 'bin',
+        bytes,
+        hasMsxHeader: false,
+        isRom: true,
+        romKind: 'rom32',
+        isMegaRom: false,
+        romHeaderOffset: 0x4000,
+        startAddr,
+        endAddr,
+        execAddr: initAddr || 0x8000,
+        payloadOffset: 0,
+        payloadLength: bytes.length,
+      };
+    }
+  }
+
+  if (!isTextExt && /\.COM$/i.test(name)) {
+    const startAddr = 0x0100;
+    const endAddr = Math.min(0xf0ff, startAddr + Math.max(0, bytes.length - 1));
+    return {
+      name,
+      relativePath,
+      fileKind: 'bin',
+      bytes,
+      hasMsxHeader: false,
+      isCom: true,
+      startAddr,
+      endAddr,
+      execAddr: startAddr,
+      payloadOffset: 0,
+      payloadLength: bytes.length,
+    };
   }
 
   const startAddr = DEFAULT_RAW_LOAD_ADDR;
@@ -316,7 +491,7 @@ export function selectMainBasicFile(
     }
 
     if (archiveBaseName) {
-      const targetStem = normalizeBinFilename(archiveBaseName).replace(/\.(ZIP|LZH|DSK)$/i, '');
+      const targetStem = normalizeBinFilename(archiveBaseName).replace(/\.(ZIP|LZH|DSK|CAS|WAV)$/i, '');
       const stemMatch = basFiles.find(
         (f) => f.name.replace(/\.(BAS|LDR)$/i, '') === targetStem
       );
@@ -397,9 +572,21 @@ export function selectMainBinFile(
   }
 
   if (archiveBaseName) {
-    const targetStem = normalizeBinFilename(archiveBaseName).replace(/\.(ZIP|LZH|DSK)$/i, '');
+    const targetStem = normalizeBinFilename(archiveBaseName).replace(/\.(ZIP|LZH|DSK|CAS|WAV)$/i, '');
     const stemMatch = bins.find((f) => f.name.replace(/\.[^.]+$/, '') === targetStem);
     if (stemMatch) return stemMatch;
+  }
+
+  // Prefer standard MSX cartridge ROMs (.ROM/.MX1/.MX2 with "AB" header)
+  const standardRoms = bins.filter((f) => f.isRom && !f.isMegaRom);
+  if (standardRoms.length > 0) {
+    return standardRoms[0];
+  }
+
+  // Prefer MSX-DOS .COM executables
+  const comFiles = bins.filter((f) => f.isCom);
+  if (comFiles.length > 0) {
+    return comFiles[0];
   }
 
   // Prefer genuine RAM-executable MSX 0xFE binaries (startAddr >= 0x4000, valid execAddr)
@@ -413,6 +600,11 @@ export function selectMainBinFile(
   );
   if (ramExecutables.length > 0) {
     return ramExecutables[0];
+  }
+
+  const anyRoms = bins.filter((f) => f.isRom);
+  if (anyRoms.length > 0) {
+    return anyRoms[0];
   }
 
   const nonScreenWithHeader = bins.filter(
