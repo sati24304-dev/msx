@@ -637,6 +637,8 @@ export class MsxDisplay {
   private vram = new Uint8Array(0x20000);
   private vramCustomized = false;
   private vramExtendedColor = false;
+  private vramBank12PatWritten = false;
+  private vramBank12ColWritten = false;
 
   // TMS9918A / V9938 VDP I/O port state (ports 0x98 data, 0x99 control/status, 0x9A palette, 0x9B indirect)
   private vdpAddr = 0;
@@ -886,6 +888,8 @@ export class MsxDisplay {
     this.vdpLatch = false;
     this.vdpFirstByte = 0;
     this.vdpReadAhead = 0;
+    this.vramBank12PatWritten = false;
+    this.vramBank12ColWritten = false;
     if (this.screenMode === 2 || this.screenMode === 4) {
       // MSX SCREEN 2 / SCREEN 4 (Graphic 2 / Graphic 3):
       // - Pattern Generator (0x0000..0x17FF) cleared to 0
@@ -2030,6 +2034,8 @@ export class MsxDisplay {
     this.vdpLatch = false;
     this.vdpPaletteLatch = false;
     this.vdpPaletteFirstByte = 0;
+    this.vramBank12PatWritten = false;
+    this.vramBank12ColWritten = false;
     if (m === 2) {
       this.vramExtendedColor = true;
       this.vramCustomized = true;
@@ -2467,7 +2473,11 @@ export class MsxDisplay {
     }
 
     if (nextMode === this.screenMode) {
-      if (this.screenMode === 1 && this.vramExtendedColor) {
+      if (
+        this.screenMode === 1 &&
+        this.vramExtendedColor &&
+        !(this.vramBank12PatWritten && this.vramBank12ColWritten)
+      ) {
         this.vramExtendedColor = false;
         if (!deferRender) this.render();
         return true;
@@ -2477,6 +2487,8 @@ export class MsxDisplay {
 
     const prevMode = this.screenMode;
     this.screenMode = nextMode;
+    this.vramBank12PatWritten = false;
+    this.vramBank12ColWritten = false;
     if (nextMode === 6 || nextMode === 7) {
       this.gfxWidth = 512;
       this.gfxHeight = (this.vdpRegs[9] & 0x80) !== 0 ? 212 : 192;
@@ -2514,8 +2526,13 @@ export class MsxDisplay {
       const prevVal = this.vdpRegs[r];
       this.vdpRegs[r] = v;
       if (r === 0) {
+        if ((prevVal & 0x06) !== 0 && (v & 0x06) === 0) {
+          this.vramBank12PatWritten = false;
+          this.vramBank12ColWritten = false;
+        }
         if (!this.applyVdpModeBits(deferRender) && this.screenMode === 1) {
-          this.vramExtendedColor = (v & 0x06) !== 0;
+          this.vramExtendedColor =
+            (v & 0x06) !== 0 || (this.vramBank12PatWritten && this.vramBank12ColWritten);
           if (this.vramExtendedColor) {
             this.vramCustomized = true;
           }
@@ -2895,6 +2912,25 @@ export class MsxDisplay {
         if (this.screenMode === 2 || this.screenMode === 4) {
           this.vramExtendedColor = true;
           this.syncScreen2VramByteToGfx(a & 0x1fff);
+        } else if (this.screenMode === 1 && v !== 0) {
+          if (a >= 0x0800 && a < 0x1800) {
+            this.vramBank12PatWritten = true;
+          } else if (a >= 0x2800 && a < 0x3800) {
+            this.vramBank12ColWritten = true;
+          }
+          if (
+            !this.vramExtendedColor &&
+            this.vramBank12PatWritten &&
+            this.vramBank12ColWritten &&
+            (this.vdpRegs[0] & 0x06) === 0 &&
+            this.vdpRegs[2] === 0x06 &&
+            this.vdpRegs[3] === 0x80 &&
+            this.vdpRegs[4] === 0x00 &&
+            this.vdpRegs[5] === 0x36 &&
+            this.vdpRegs[6] === 0x07
+          ) {
+            this.vramExtendedColor = true;
+          }
         }
       }
     } else if (this.rasterFrameActive) {
@@ -6729,10 +6765,16 @@ export class MsxDisplay {
           ? (colHigh | ((band.r3 & 0x80) !== 0 ? 0x2000 : 0x0000)) & 0x1ffff
           : (colHigh | ((band.r3 & 0xff) * 0x0040)) & 0x1ffff;
         const isGraphic3 = band.screenMode === 4 || ((band.r0 & 0x0e) === 0x04 && (band.r1 & 0x18) === 0);
+        const implicitFull3Bank =
+          useExtendedColor &&
+          !isGraphic3 &&
+          (band.r0 & 0x06) === 0 &&
+          band.r3 === 0x80 &&
+          band.r4 === 0x00;
         const third = tileY >> 3;
-        const patBankMask = isGraphic3 ? 0x03 : band.r4 & 0x03;
-        const colBankMask = isGraphic3 ? 0x03 : (band.r3 >> 5) & 0x03;
-        const colChMask = isGraphic3 ? 0xff : ((band.r3 & 0x1f) << 3) | 0x07;
+        const patBankMask = isGraphic3 || implicitFull3Bank ? 0x03 : band.r4 & 0x03;
+        const colBankMask = isGraphic3 || implicitFull3Bank ? 0x03 : (band.r3 >> 5) & 0x03;
+        const colChMask = isGraphic3 || implicitFull3Bank ? 0xff : ((band.r3 & 0x1f) << 3) | 0x07;
         const patBankOffset = useExtendedColor ? (third & patBankMask) * 0x0800 : 0;
         const colBankOffset = useExtendedColor ? (third & colBankMask) * 0x0800 : 0;
         const bgRgb = (band.r8 & 0x20) !== 0 ? this.getColorRgb(0) : bdRgb;
@@ -6892,9 +6934,15 @@ export class MsxDisplay {
         : (colHigh | ((this.vdpRegs[3] & 0xff) * 0x0040)) & 0x1ffff;
       const isGraphic3 =
         this.screenMode === 4 || ((this.vdpRegs[0] & 0x0e) === 0x04 && (this.vdpRegs[1] & 0x18) === 0);
-      const patBankMask = isGraphic3 ? 0x03 : this.vdpRegs[4] & 0x03;
-      const colBankMask = isGraphic3 ? 0x03 : (this.vdpRegs[3] >> 5) & 0x03;
-      const colChMask = isGraphic3 ? 0xff : ((this.vdpRegs[3] & 0x1f) << 3) | 0x07;
+      const implicitFull3Bank =
+        useExtendedColor &&
+        !isGraphic3 &&
+        (this.vdpRegs[0] & 0x06) === 0 &&
+        this.vdpRegs[3] === 0x80 &&
+        this.vdpRegs[4] === 0x00;
+      const patBankMask = isGraphic3 || implicitFull3Bank ? 0x03 : this.vdpRegs[4] & 0x03;
+      const colBankMask = isGraphic3 || implicitFull3Bank ? 0x03 : (this.vdpRegs[3] >> 5) & 0x03;
+      const colChMask = isGraphic3 || implicitFull3Bank ? 0xff : ((this.vdpRegs[3] & 0x1f) << 3) | 0x07;
 
       for (let tileY = 0; tileY < ROWS; tileY++) {
         const third = tileY >> 3;
@@ -8739,6 +8787,14 @@ export class MsxDisplay {
     const regs = base64ToUint8(snap.vdpRegsB64);
     this.vdpRegs.fill(0);
     this.vdpRegs.set(regs.subarray(0, this.vdpRegs.length));
+    const restoreImplicit3Bank =
+      this.screenMode === 1 &&
+      this.vramExtendedColor &&
+      (this.vdpRegs[0] & 0x06) === 0 &&
+      this.vdpRegs[3] === 0x80 &&
+      this.vdpRegs[4] === 0x00;
+    this.vramBank12PatWritten = restoreImplicit3Bank;
+    this.vramBank12ColWritten = restoreImplicit3Bank;
 
     if (Array.isArray(snap.paletteRgb) && snap.paletteRgb.length >= 16) {
       for (let i = 0; i < 16; i++) {

@@ -7640,6 +7640,7 @@ export class BasicInterpreter {
       case 0x00ed: // SETGRP
       case 0x00f1: // SETMLT
       case 0x010b: // KNJPRT
+      case 0x0111: // CHGCLR (MSX2 Sub-ROM)
       case 0x0115: // SETPAG (legacy alias)
       case 0x013d: // SETPAG (MSX2 Sub-ROM)
       case 0x0141: // INIPLT
@@ -9401,8 +9402,8 @@ export class BasicInterpreter {
           cpu.iff1 = true;
           cpu.iff2 = true;
           handled = true;
-        } else if (isSubRom && target === 0x00c9) {
-          // MSX2 Sub-ROM CHGCLR
+        } else if (isSubRom && (target === 0x00c9 || target === 0x0111)) {
+          // MSX2 Sub-ROM CHGCLR (&H0111 standard, &H00C9 legacy alias)
           handled = this.handleBiosCall(0x0062, cpu);
         } else if (isSubRom && target === 0x00cd) {
           // MSX2 Sub-ROM CHGMDP (A = screen mode + initialize palette)
