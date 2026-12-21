@@ -155,6 +155,7 @@ const BUILTIN_FONT_ROWS: Record<number, number[]> = {
   93: [0x3c, 0x0c, 0x0c, 0x0c, 0x0c, 0x0c, 0x3c, 0x00], // ']'
   94: [0x18, 0x24, 0x42, 0x00, 0x00, 0x00, 0x00, 0x00], // '^'
   95: [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x7e, 0x00], // '_'
+  96: [0x30, 0x18, 0x0c, 0x00, 0x00, 0x00, 0x00, 0x00], // '`'
   97: [0x00, 0x00, 0x38, 0x04, 0x3c, 0x44, 0x3c, 0x00], // 'a'
   98: [0x40, 0x40, 0x78, 0x44, 0x44, 0x44, 0x78, 0x00], // 'b'
   99: [0x00, 0x00, 0x3c, 0x40, 0x40, 0x40, 0x3c, 0x00], // 'c'
@@ -833,7 +834,7 @@ export class MsxDisplay {
   }
 
   public getSpriteColorBase(): number {
-    return (this.getSpriteAttrBase() - 0x0200) & 0x1ffff;
+    return (this.getSpriteAttrBase() & ~0x0200) & 0x1ffff;
   }
 
   private getSpriteEndSentinelY(): number {
@@ -2090,7 +2091,7 @@ export class MsxDisplay {
     this.printNameTableBase = Math.floor(addr) & 0x3fff;
   }
 
-  public setPage(disp?: number, active?: number): void {
+  public setPage(disp?: number, active?: number, deferRender = false): void {
     if (disp !== undefined && Number.isFinite(disp)) {
       this.displayPage = Math.max(0, Math.min(3, Math.floor(disp)));
       if (this.screenMode >= 5) {
@@ -2100,7 +2101,9 @@ export class MsxDisplay {
     if (active !== undefined && Number.isFinite(active)) {
       this.activePage = Math.max(0, Math.min(3, Math.floor(active)));
     }
-    this.render();
+    if (!deferRender) {
+      this.render();
+    }
   }
 
   public setAdjust(x: number, y: number): void {
@@ -2186,6 +2189,7 @@ export class MsxDisplay {
 
   private vblankFlag = true;
   private s1FhPending = false;
+  private rasterFhFired = false;
   private s2VrPending = true;
   private s2HrToggle = false;
   private s2HrReadCount = 0;
@@ -2193,8 +2197,10 @@ export class MsxDisplay {
   public signalVBlank(setVBlankFlag = true): void {
     if (setVBlankFlag) {
       this.vblankFlag = true;
+      this.s1FhPending = true;
+    } else {
+      this.s1FhPending = false;
     }
-    this.s1FhPending = (this.vdpRegs[0] & 0x10) !== 0;
     this.s2VrPending = true;
     this.s2HrReadCount = 0;
   }
@@ -2243,6 +2249,7 @@ export class MsxDisplay {
     this.rasterCollisionDirty = false;
     this.rasterCollisionFired = false;
     this.rasterVBlankFired = false;
+    this.rasterFhFired = false;
     this.spriteCollisionLatched = false;
     this.rasterSplits = [this.captureRasterState(0)];
   }
@@ -2264,6 +2271,14 @@ export class MsxDisplay {
       ) {
         this.spriteCollisionLatched = true;
         this.rasterCollisionFired = true;
+      }
+    }
+    if (!this.rasterFhFired) {
+      // V9938/V9958 S#1 bit 0 (FH) latches when raster reaches (R#19 - R#23) regardless of IE1 (R#0 bit 4)
+      const targetLine = (this.vdpRegs[19] - this.vdpRegs[23]) & 0xff;
+      if (y >= Math.min(255, targetLine)) {
+        this.s1FhPending = true;
+        this.rasterFhFired = true;
       }
     }
     if (!this.rasterVBlankFired && y >= MSX_HEIGHT) {
@@ -2581,6 +2596,9 @@ export class MsxDisplay {
       } else if (r === 16) {
         this.vdpRegs[16] = v & 0x0f;
         this.vdpPaletteLatch = false;
+      } else if (r === 19) {
+        // R#19: Line interrupt scanline; writing a new target line re-arms S#1 FH for that line
+        this.rasterFhFired = false;
       } else if (r === 23) {
         // R#23 (BASIC VDP(24)): Vertical display scroll offset
         if (!deferRender) this.render();
@@ -3075,17 +3093,50 @@ export class MsxDisplay {
    * R#17 bit 7 = 0 enables auto-increment; bits 0..5 select register 0..46.
    * Writing to R#17 via port &H9B is ignored per V9938 hardware specification.
    */
-  public writeVdpIndirect(val: number, deferRender = false): void {
+  public writeVdpIndirect(
+    val: number,
+    deferRender = false
+  ): { cmd: number; lo: number; sx: number; sy: number; dx: number; dy: number; nx: number; ny: number; clr: number; arg: number } | null {
     const v = Math.floor(val) & 0xff;
     const r17 = this.vdpRegs[17];
     const reg = r17 & 0x3f;
     const autoInc = (r17 & 0x80) === 0;
+    let cmdInfo: {
+      cmd: number;
+      lo: number;
+      sx: number;
+      sy: number;
+      dx: number;
+      dy: number;
+      nx: number;
+      ny: number;
+      clr: number;
+      arg: number;
+    } | null = null;
+    if (reg === 46) {
+      const r = this.vdpRegs;
+      const w = this.gfxWidth;
+      const xMask = w > 256 ? 0x1ff : 0xff;
+      cmdInfo = {
+        cmd: (v >> 4) & 0x0f,
+        lo: v & 0x0f,
+        sx: (r[32] | ((r[33] & 0x01) << 8)) & xMask,
+        sy: r[34] | ((r[35] & 0x03) << 8),
+        dx: (r[36] | ((r[37] & 0x01) << 8)) & xMask,
+        dy: r[38] | ((r[39] & 0x03) << 8),
+        nx: r[40] | ((r[41] & 0x01) << 8),
+        ny: r[42] | ((r[43] & 0x03) << 8),
+        clr: r[44] & 0xff,
+        arg: r[45] & 0xff,
+      };
+    }
     if (reg !== 17 && reg < this.vdpRegs.length) {
       this.setVdp(reg, v, deferRender);
     }
     if (autoInc) {
       this.vdpRegs[17] = (r17 & 0x80) | ((reg + 1) & 0x3f);
     }
+    return cmdInfo;
   }
 
   public readVdpStatus(): number {
@@ -3330,6 +3381,138 @@ export class MsxDisplay {
   }
 
   /**
+   * Executes a V9938/V9958 VDP command from a 14-byte parameter block (R#32..R#45)
+   * and command byte (R#46), used by MSX2 Sub-ROM BLTVV (&H0191).
+   */
+  public executeVdpCommandBlock(params: Uint8Array, cmdByte: number, deferRender = false): void {
+    this.vdpCmdTransfer = null;
+    for (let i = 0; i < 14 && i < params.length; i++) {
+      this.vdpRegs[32 + i] = params[i] & 0xff;
+    }
+    this.vdpRegs[46] = cmdByte & 0xff;
+    this.executeVdpCommand();
+    if (!deferRender) {
+      this.render();
+    }
+  }
+
+  /**
+   * Returns non-zero byte counts in each 32KB VRAM page (Pages 0..3 of 128KB VRAM).
+   */
+  public getVramPageNonZeroCounts(): [number, number, number, number] {
+    const counts: [number, number, number, number] = [0, 0, 0, 0];
+    for (let p = 0; p < 4; p++) {
+      const base = p * 0x8000;
+      let nz = 0;
+      for (let i = 0; i < 0x8000; i++) {
+        if (this.vram[base + i] !== 0) nz++;
+      }
+      counts[p] = nz;
+    }
+    return counts;
+  }
+
+  /**
+   * MSX2 Sub-ROM BLTMV (&H0199): copies packed pixel data from CPU memory into VRAM
+   * at (dx, dy) with dimensions (nx, ny), direction bits in arg, and logical op lo.
+   */
+  public bltMemoryToVram(
+    dx: number,
+    dy: number,
+    nx: number,
+    ny: number,
+    arg: number,
+    lo: number,
+    packedData: Uint8Array,
+    deferRender = false
+  ): void {
+    if (this.screenMode < 5 || nx <= 0 || ny <= 0) return;
+    const w = this.gfxWidth;
+    const stepX = (arg & 0x04) !== 0 ? -1 : 1;
+    const stepY = (arg & 0x08) !== 0 ? -1 : 1;
+    const is4bpp = this.screenMode === 5 || this.screenMode === 7;
+    const is2bpp = this.screenMode === 6;
+    const ppb = is4bpp ? 2 : is2bpp ? 4 : 1;
+    let byteIdx = 0;
+    let subIdx = 0;
+
+    for (let iy = 0; iy < ny; iy++) {
+      const curY = (dy + iy * stepY) & 0x3ff;
+      for (let ix = 0; ix < nx; ix++) {
+        const curX = dx + ix * stepX;
+        const b = byteIdx < packedData.length ? packedData[byteIdx] : 0;
+        let px: number;
+        if (is4bpp) {
+          px = subIdx === 0 ? (b >> 4) & 0x0f : b & 0x0f;
+        } else if (is2bpp) {
+          px = (b >> ((3 - subIdx) * 2)) & 0x03;
+        } else {
+          px = b;
+        }
+        subIdx++;
+        if (subIdx >= ppb) {
+          subIdx = 0;
+          byteIdx++;
+        }
+        if (curX >= 0 && curX < w) {
+          this.writeVdpCmdPixel(curX, curY, px, lo & 0x0f);
+        }
+      }
+      if (subIdx !== 0) {
+        subIdx = 0;
+        byteIdx++;
+      }
+    }
+    if (!deferRender) {
+      this.render();
+    }
+  }
+
+  /**
+   * MSX2 Sub-ROM BLTVM (&H0195): reads a rectangle (sx, sy, nx, ny) from VRAM
+   * into a packed byte array (matching MSX2 COPY array format).
+   */
+  public bltVramToMemory(sx: number, sy: number, nx: number, ny: number, arg: number): Uint8Array {
+    if (this.screenMode < 5 || nx <= 0 || ny <= 0) return new Uint8Array(0);
+    const w = this.gfxWidth;
+    const stepX = (arg & 0x04) !== 0 ? -1 : 1;
+    const stepY = (arg & 0x08) !== 0 ? -1 : 1;
+    const is4bpp = this.screenMode === 5 || this.screenMode === 7;
+    const is2bpp = this.screenMode === 6;
+    const ppb = is4bpp ? 2 : is2bpp ? 4 : 1;
+    const bytesPerRow = Math.ceil(nx / ppb);
+    const out = new Uint8Array(bytesPerRow * ny);
+    let outIdx = 0;
+
+    for (let iy = 0; iy < ny; iy++) {
+      const curY = (sy + iy * stepY) & 0x3ff;
+      let acc = 0;
+      let subIdx = 0;
+      for (let ix = 0; ix < nx; ix++) {
+        const curX = sx + ix * stepX;
+        const px = curX >= 0 && curX < w ? this.readVdpCmdPixel(curX, curY) : 0;
+        if (is4bpp) {
+          acc = subIdx === 0 ? (px & 0x0f) << 4 : acc | (px & 0x0f);
+        } else if (is2bpp) {
+          acc |= (px & 0x03) << ((3 - subIdx) * 2);
+        } else {
+          acc = px & 0xff;
+        }
+        subIdx++;
+        if (subIdx >= ppb) {
+          out[outIdx++] = acc;
+          acc = 0;
+          subIdx = 0;
+        }
+      }
+      if (subIdx !== 0) {
+        out[outIdx++] = acc;
+      }
+    }
+    return out;
+  }
+
+  /**
    * Executes a V9938/V9958 VDP graphics command triggered by writing to R#46.
    * Supports HMMC, LMMC, LMCM, HMMV, HMMM, YMMM, LINE, LMMV, LMMM, PSET, POINT, SRCH, and STOP in SCREEN 5..12.
    */
@@ -3349,11 +3532,13 @@ export class MsxDisplay {
     const pageMask = this.getVdpPageMask();
     const colorMask = this.getVdpColorMask();
 
-    const sx = r[32] | ((r[33] & 0x01) << 8);
-    const sy = r[34] | ((r[35] & 0x03) << 8);
-    const dx = r[36] | ((r[37] & 0x01) << 8);
-    const dy = r[38] | ((r[39] & 0x03) << 8);
-    const rawNx = r[40] | ((r[41] & 0x03) << 8);
+    const xMask = w > 256 ? 0x1ff : 0xff;
+    const yHiMask = pageMask > 1 ? 0x03 : 0x01;
+    const sx = (r[32] | ((r[33] & 0x01) << 8)) & xMask;
+    const sy = r[34] | ((r[35] & yHiMask) << 8);
+    const dx = (r[36] | ((r[37] & 0x01) << 8)) & xMask;
+    const dy = r[38] | ((r[39] & yHiMask) << 8);
+    const rawNx = r[40] | ((r[41] & 0x01) << 8);
     const rawNy = r[42] | ((r[43] & 0x03) << 8);
     const clr = r[44] & 0xff;
     const arg = r[45];
@@ -3550,6 +3735,10 @@ export class MsxDisplay {
         }
         const is4bpp = this.screenMode === 5 || this.screenMode === 7;
         const is2bpp = this.screenMode === 6;
+        const ppb = is4bpp ? 2 : is2bpp ? 4 : 1;
+        const alignMask = ~(ppb - 1);
+        const alignedDx = dx & alignMask;
+        const alignedNx = (rawNx === 0 ? w : (rawNx & alignMask)) || w;
         const hiNibble = (clr >> 4) & 0x0f;
         const loNibble = clr & 0x0f;
 
@@ -3559,19 +3748,22 @@ export class MsxDisplay {
           const localY = y & 0xff;
           const page = this.gfxPages[pageIdx];
           const rowOff = localY * w;
-          for (let ix = 0; ix < nx; ix++) {
-            const x = dx + ix * stepX;
-            if (x < 0 || x >= w) break;
-            let px: number;
-            if (is4bpp) {
-              px = (x & 1) === 0 ? hiNibble : loNibble;
-            } else if (is2bpp) {
-              px = (clr >> ((3 - (x & 3)) * 2)) & 0x03;
-            } else {
-              px = clr;
+          for (let ix = 0; ix < alignedNx; ix += ppb) {
+            const baseX = alignedDx + ix * stepX;
+            if (baseX < 0 || baseX >= w) break;
+            for (let p = 0; p < ppb; p++) {
+              const x = baseX + p;
+              let px: number;
+              if (is4bpp) {
+                px = p === 0 ? hiNibble : loNibble;
+              } else if (is2bpp) {
+                px = (clr >> ((3 - p) * 2)) & 0x03;
+              } else {
+                px = clr;
+              }
+              page[rowOff + x] = px;
+              this.syncBitmapPixelToVram(pageIdx, x, localY, px);
             }
-            page[rowOff + x] = px;
-            this.syncBitmapPixelToVram(pageIdx, x, localY, px);
           }
         }
         const endDy = (dy + ny * stepY) & 0x3ff;
@@ -3583,18 +3775,22 @@ export class MsxDisplay {
       }
       case 0x0d: {
         // HMMM: High-speed VRAM-to-VRAM rectangle copy (byte-level, no logical op)
-        const nx = rawNx === 0 ? w : rawNx;
+        const ppb = this.screenMode === 5 || this.screenMode === 7 ? 2 : this.screenMode === 6 ? 4 : 1;
+        const alignMask = ~(ppb - 1);
+        const alignedSx = sx & alignMask;
+        const alignedDx = dx & alignMask;
+        const nx = (rawNx === 0 ? w : (rawNx & alignMask)) || w;
         const ny = rawNy === 0 ? 1024 : rawNy;
         let copiedOverlays: GraphicTextOverlay[] = [];
         let copyDstPage = 0;
         let copyDeltaX = 0;
         let copyDeltaY = 0;
         if (this.graphicTextOverlays.length > 0 || this.vectorLineOverlays.length > 0) {
-          const sx0 = stepX > 0 ? sx : Math.max(0, sx - nx + 1);
-          const dx0 = stepX > 0 ? dx : Math.max(0, dx - nx + 1);
+          const sx0 = stepX > 0 ? alignedSx : Math.max(0, alignedSx - nx + ppb);
+          const dx0 = stepX > 0 ? alignedDx : Math.max(0, alignedDx - nx + ppb);
           const rw = Math.min(
-            stepX > 0 ? Math.max(0, Math.min(nx, w - sx)) : Math.max(0, sx - sx0 + 1),
-            stepX > 0 ? Math.max(0, Math.min(nx, w - dx)) : Math.max(0, dx - dx0 + 1)
+            stepX > 0 ? Math.max(0, Math.min(nx, w - alignedSx)) : Math.max(0, alignedSx + ppb - sx0),
+            stepX > 0 ? Math.max(0, Math.min(nx, w - alignedDx)) : Math.max(0, alignedDx + ppb - dx0)
           );
           const sp0 = (sy >> 8) & pageMask;
           const dp0 = (dy >> 8) & pageMask;
@@ -3625,14 +3821,16 @@ export class MsxDisplay {
           const dstPage = this.gfxPages[dstPageIdx];
           const srcRow = (curSy & 0xff) * w;
           const dstRow = dstLocalY * w;
-          for (let ix = 0; ix < nx; ix++) {
-            const curSx = sx + ix * stepX;
-            const curDx = dx + ix * stepX;
+          for (let ix = 0; ix < nx; ix += ppb) {
+            const curSx = alignedSx + ix * stepX;
+            const curDx = alignedDx + ix * stepX;
             if (curSx < 0 || curSx >= w || curDx < 0 || curDx >= w) break;
-            const val = srcPage[srcRow + curSx];
-            const px = val >= 0 ? val : (this.bgColor & colorMask);
-            dstPage[dstRow + curDx] = px;
-            this.syncBitmapPixelToVram(dstPageIdx, curDx, dstLocalY, px);
+            for (let p = 0; p < ppb; p++) {
+              const val = srcPage[srcRow + curSx + p];
+              const px = val >= 0 ? val : (this.bgColor & colorMask);
+              dstPage[dstRow + curDx + p] = px;
+              this.syncBitmapPixelToVram(dstPageIdx, curDx + p, dstLocalY, px);
+            }
           }
         }
         if (copiedOverlays.length > 0) {
@@ -3650,13 +3848,16 @@ export class MsxDisplay {
       }
       case 0x0e: {
         // YMMM: High-speed VRAM-to-VRAM Y-direction copy from DX to screen edge
+        const ppb = this.screenMode === 5 || this.screenMode === 7 ? 2 : this.screenMode === 6 ? 4 : 1;
+        const alignMask = ~(ppb - 1);
+        const alignedDx = dx & alignMask;
         const ny = rawNy === 0 ? 1024 : rawNy;
-        const xCount = stepX > 0 ? Math.max(0, w - dx) : Math.max(0, dx + 1);
+        const xCount = stepX > 0 ? Math.max(0, w - alignedDx) : Math.max(0, alignedDx + ppb);
         let copiedOverlays: GraphicTextOverlay[] = [];
         let copyDstPage = 0;
         let copyDeltaY = 0;
         if ((this.graphicTextOverlays.length > 0 || this.vectorLineOverlays.length > 0) && xCount > 0) {
-          const rx0 = stepX > 0 ? dx : 0;
+          const rx0 = stepX > 0 ? alignedDx : 0;
           const sp0 = (sy >> 8) & pageMask;
           const dp0 = (dy >> 8) & pageMask;
           const endSy = (sy + (ny - 1) * stepY) & 0x3ff;
@@ -3685,13 +3886,16 @@ export class MsxDisplay {
           const dstPage = this.gfxPages[dstPageIdx];
           const srcRow = (curSy & 0xff) * w;
           const dstRow = dstLocalY * w;
-          for (let ix = 0; ix < xCount; ix++) {
-            const x = dx + ix * stepX;
-            if (x < 0 || x >= w) break;
-            const val = srcPage[srcRow + x];
-            const px = val >= 0 ? val : (this.bgColor & colorMask);
-            dstPage[dstRow + x] = px;
-            this.syncBitmapPixelToVram(dstPageIdx, x, dstLocalY, px);
+          for (let ix = 0; ix < xCount; ix += ppb) {
+            const baseX = alignedDx + ix * stepX;
+            if (baseX < 0 || baseX >= w) break;
+            for (let p = 0; p < ppb; p++) {
+              const x = baseX + p;
+              const val = srcPage[srcRow + x];
+              const px = val >= 0 ? val : (this.bgColor & colorMask);
+              dstPage[dstRow + x] = px;
+              this.syncBitmapPixelToVram(dstPageIdx, x, dstLocalY, px);
+            }
           }
         }
         if (copiedOverlays.length > 0) {
@@ -3749,13 +3953,16 @@ export class MsxDisplay {
       }
       case 0x0f: {
         // HMMC: High-speed move CPU to VRAM (first byte in R#44, subsequent bytes via R#44)
-        const nx = rawNx === 0 ? w : rawNx;
+        const ppb = this.screenMode === 5 || this.screenMode === 7 ? 2 : this.screenMode === 6 ? 4 : 1;
+        const alignMask = ~(ppb - 1);
+        const alignedDx = dx & alignMask;
+        const nx = (rawNx === 0 ? w : (rawNx & alignMask)) || w;
         const ny = rawNy === 0 ? 1024 : rawNy;
         this.vdpCmdTransfer = {
           kind: 'HMMC',
           lo: 0,
-          startX: dx,
-          curX: dx,
+          startX: alignedDx,
+          curX: alignedDx,
           curY: dy,
           ix: 0,
           iy: 0,
@@ -4682,7 +4889,13 @@ export class MsxDisplay {
       this.textGridVersion++;
 
       // Sync to active VRAM Name Table (SCREEN 0: 40/80 cols at &H0000, SCREEN 1: 32 cols at &H1800)
-      if (!wide && vramCode !== undefined && vramCol < stride && this.cursorY < ROWS) {
+      if (
+        (this.screenMode === 0 || this.screenMode === 1) &&
+        !wide &&
+        vramCode !== undefined &&
+        vramCol < stride &&
+        this.cursorY < ROWS
+      ) {
         this.vram[(ntBase + this.cursorY * stride + vramCol) & 0x3fff] = vramCode;
       }
 
@@ -5166,6 +5379,7 @@ export class MsxDisplay {
     kctx.fillText(ch, 8, 8.5, 16);
 
     const img = kctx.getImageData(0, 0, 16, 16).data;
+    let hasInk = false;
     for (let r = 0; r < 16; r++) {
       let mask = 0;
       for (let c = 0; c < 16; c++) {
@@ -5174,10 +5388,100 @@ export class MsxDisplay {
         }
       }
       rows[r] = mask;
+      if (mask !== 0) hasInk = true;
+    }
+
+    if (!hasInk) {
+      // Fallback 16x16 hollow box if the host font lacks this glyph
+      rows[0] = 0x7ffe;
+      for (let r = 1; r < 15; r++) rows[r] = 0x4002;
+      rows[15] = 0x7ffe;
     }
 
     this.kanjiBitmapCache.set(ch, rows);
     return rows;
+  }
+
+  /**
+   * Reads a single byte from the 128KB MSX Kanji ROM (JIS Level 1 via &HD8/&HD9, JIS Level 2 via &HDA/&HDB).
+   * Each 16x16 character occupies 32 bytes arranged in four 8x8 VDP quadrants (0=TL, 1=TR, 2=BL, 3=BR).
+   *
+   * Real MSX2 JIS1 Kanji ROM (4096 chars = &H000..&HFFF) layout:
+   * - &H000..&H05F (&H00000..&H00BFF): 8x16 half-width ASCII (&H20..&H7F) in left 8px (Q0+Q2; Q1/Q3=0)
+   * - &H060..&H0BF (&H00C00..&H017FF): JIS Row &H21 (Symbols 1)
+   * - &H0C0..&H11F (&H01800..&H023FF): JIS Row &H22 (Symbols 2)
+   * - &H120..&H17F (&H02400..&H02FFF): JIS Row &H24 (Hiragana)
+   * - &H180..&H1DF (&H03000..&H03BFF): JIS Row &H25 (Katakana)
+   * - &H1E0..&H23F (&H03C00..&H047FF): JIS Row &H26 (Greek)
+   * - &H240..&H29F (&H04800..&H053FF): JIS Row &H27 (Cyrillic)
+   * - &H2A0..&H2FF (&H05400..&H05FFF): JIS Row &H28 (Box drawing)
+   * - &H300..&H35F (&H06000..&H06BFF): 8x16 half-width Katakana / MSX ANK (&HA0..&HFF) in left 8px (Q0+Q2)
+   * - &H360..&H3FF (&H06C00..&H07FFF): Unassigned (&H00)
+   * - &H400..&HFFF (&H08000..&H1FFFF): JIS Level 1 Kanji (Rows &H30..&H4F, 32 * 96)
+   */
+  public readKanjiRomByte(jisLevel: 1 | 2, addr17: number): number {
+    const a = addr17 & 0x1ffff;
+    const charIdx = (a >> 5) & 0x0fff;
+    const byteIdx = a & 0x1f;
+    const quadrant = byteIdx >> 3; // 0=TL, 1=TR, 2=BL, 3=BR
+
+    let hi = 0;
+    let lo = 0;
+    if (jisLevel === 1) {
+      if (charIdx < 0x060) {
+        // 0x000..0x05F (0x00000..0x00BFF): 8x16 half-width ASCII (0x20..0x7F) in left half (Q0=top, Q2=bottom)
+        if ((quadrant & 1) !== 0) return 0x00;
+        const ascii = 0x20 + charIdx;
+        if (ascii === 0x20 || ascii === 0x7f) return 0x00;
+        const raw8 = BUILTIN_FONT_ROWS[ascii];
+        if (!raw8) return 0x00;
+        const row16 = (quadrant >= 2 ? 8 : 0) + (byteIdx & 7);
+        return raw8[row16 >> 1] ?? 0x00;
+      } else if (charIdx < 0x300) {
+        // Non-Kanji JIS rows: row 1..7 -> JIS 0x21, 0x22, 0x24, 0x25, 0x26, 0x27, 0x28
+        const rowIdx = Math.floor(charIdx / 96); // 1..7
+        const jisRows = [0x20, 0x21, 0x22, 0x24, 0x25, 0x26, 0x27, 0x28];
+        hi = jisRows[rowIdx] ?? 0;
+        lo = 0x20 + (charIdx % 96);
+      } else if (charIdx >= 0x400) {
+        // JIS Level 1 Kanji (JIS rows 0x30..0x4F, 96 entries per row: 0x20..0x7F)
+        const rel = charIdx - 0x400;
+        hi = 0x30 + Math.floor(rel / 96);
+        lo = 0x20 + (rel % 96);
+      } else if (charIdx < 0x360) {
+        // 0x300..0x35F (0x06000..0x06BFF): 8x16 half-width Katakana & MSX symbols (0xA0..0xFF) in left half
+        if ((quadrant & 1) !== 0) return 0x00;
+        const ankCode = 0xa0 + (charIdx - 0x300);
+        const raw8 = BUILTIN_FONT_ROWS[ankCode];
+        if (!raw8) return 0x00;
+        const row16 = (quadrant >= 2 ? 8 : 0) + (byteIdx & 7);
+        return raw8[row16 >> 1] ?? 0x00;
+      } else {
+        return 0x00;
+      }
+    } else {
+      // JIS Level 2 Kanji (JIS rows 0x50..0x74, 37 rows * 96 entries)
+      if (charIdx >= 37 * 96) {
+        return 0x00;
+      }
+      hi = 0x50 + Math.floor(charIdx / 96);
+      lo = 0x20 + (charIdx % 96);
+    }
+
+    // Unassigned column slots (0x20, 0x7F) and JIS 0x2121 (full-width space) are 0x00 on real MSX Kanji ROM
+    if (hi === 0 || (hi === 0x21 && lo === 0x21) || lo < 0x21 || lo > 0x7e) {
+      return 0x00;
+    }
+
+    const ch = this.decodeKanjiCode((hi << 8) | lo);
+    if (!ch) {
+      return 0x00;
+    }
+
+    const rows = this.getKanjiBitmap(ch);
+    const row = (quadrant >= 2 ? 8 : 0) + (byteIdx & 7);
+    const isRight = (quadrant & 1) !== 0;
+    return isRight ? rows[row] & 0xff : (rows[row] >> 8) & 0xff;
   }
 
   /**
@@ -8259,6 +8563,7 @@ export class MsxDisplay {
     ctx.save();
     ctx.textBaseline = 'top';
     ctx.textAlign = 'left';
+    const hasVramFontTable = this.screenMode === 0 || this.screenMode === 1;
     let lastStdFont = '';
     for (let row = 0; row < ROWS; row++) {
       const rowCells = this.textGrid[row];
@@ -8278,7 +8583,6 @@ export class MsxDisplay {
           const code = cell.vramCode ?? toMsxCharCode(cell.ch);
           const isMsxChar =
             cell.vramCode !== undefined || isMsx8BitChar(cell.ch);
-          const hasVramFontTable = this.screenMode === 0 || this.screenMode === 1;
           const canReplaceHq =
             isMsxChar &&
             (hasVramFontTable
@@ -8309,7 +8613,9 @@ export class MsxDisplay {
           for (let r = 0; r < 8; r++) {
             const patByte = fallbackRows
               ? fallbackRows[r]
-              : this.vram[(textFontBase + code * 8 + r) & 0x3fff];
+              : hasVramFontTable
+                ? this.vram[(textFontBase + code * 8 + r) & 0x3fff]
+                : 0;
             if (patByte === 0) continue;
             for (let b = 0; b < 8; b++) {
               if ((patByte & (0x80 >> b)) !== 0) {
@@ -8342,8 +8648,13 @@ export class MsxDisplay {
           const code = cell.vramCode ?? toMsxCharCode(cell.ch);
           const dotW = cellW / 8;
           const dotH = cellH / 8;
+          const fallbackRows = !hasVramFontTable ? BUILTIN_FONT_ROWS[code] : undefined;
           for (let r = 0; r < 8; r++) {
-            const patByte = this.vram[(textFontBase + code * 8 + r) & 0x3fff];
+            const patByte = fallbackRows
+              ? fallbackRows[r]
+              : hasVramFontTable
+                ? this.vram[(textFontBase + code * 8 + r) & 0x3fff]
+                : 0;
             if (patByte === 0) continue;
             for (let b = 0; b < 8; b++) {
               if ((patByte & (0x80 >> b)) !== 0) {

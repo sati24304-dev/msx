@@ -1493,7 +1493,15 @@ class RetroBasicDojoApp {
 
     if (this.interpreter.getStatus() !== 'RUNNING') return;
 
-    const code = e.code || (e.key === ' ' || e.key === '\u3000' ? 'Space' : '');
+    const code =
+      e.code ||
+      (e.key === ' ' || e.key === '\u3000'
+        ? 'Space'
+        : e.key === 'Enter'
+          ? 'Enter'
+          : e.key === 'Escape'
+            ? 'Escape'
+            : '');
     if (
       code === 'ArrowUp' ||
       code === 'ArrowDown' ||
@@ -5468,7 +5476,15 @@ class RetroBasicDojoApp {
       return `10 REM === MSX カートリッジROM 自動起動 ===\n20 BLOAD "${filename}", R`;
     }
     if (isCom) {
-      return `10 REM === MSX-DOS .COM 自動起動 ===\n20 BLOAD "${filename}", R`;
+      const diskFiles = this.interpreter.listBinFiles();
+      const sampleArg = diskFiles.find(
+        (f) =>
+          f.name.toUpperCase() !== filename.toUpperCase() &&
+          /\.(SCE|DAT|TXT|BGM|MML|BIN)$/i.test(f.name) &&
+          !/^README\./i.test(f.name)
+      );
+      const hint = sampleArg ? ` (引数例: BLOAD "${filename} ${sampleArg.name}", R)` : '';
+      return `10 REM === MSX-DOS .COM 自動起動${hint} ===\n20 BLOAD "${filename}", R`;
     }
     return `10 REM === 仮想ディスク バイナリ自動起動 ===\n20 BLOAD "${filename}", R`;
   }

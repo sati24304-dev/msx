@@ -572,8 +572,8 @@ export class Z80Cpu {
     }
     this.consecutiveNops = 0;
     this.nopSlideCount = 0;
-    // Use current SP if it points to valid RAM stack area below Disk-BASIC work area (&HF340)
-    if (this.sp < 0x8000 || this.sp > 0xf340) {
+    // Use current SP if it points to valid RAM stack area up to standard MSX HIMEM (&HF380)
+    if (this.sp < 0x8000 || this.sp > 0xf380) {
       this.sp = 0xf160;
     }
     this.entrySp = this.sp;
@@ -868,6 +868,15 @@ export class Z80Cpu {
     }
   }
 
+  private syncEntrySpOnExplicitLoad(): void {
+    // ROMs/MegaROMs commonly relocate SP to &HF380 (above the initial &HF180 entrySp).
+    // Keep entrySp tracking the highest stack base so unhandled-BIOS / NOP-slide recovery
+    // does not falsely treat a relocated stack as underflowed and abort execution.
+    if (!this.inInterruptHook && this.sp > this.entrySp && this.sp <= 0xf800) {
+      this.entrySp = this.sp;
+    }
+  }
+
   private getRP2(idx: number, xyReg?: 'ix' | 'iy'): number {
     switch (idx & 3) {
       case 0: return this.bc;
@@ -993,6 +1002,7 @@ export class Z80Cpu {
           if (q === 0) {
             // LD rp[p], nn
             this.setRP(p, this.fetch16(), xyReg);
+            if (p === 3) this.syncEntrySpOnExplicitLoad();
           } else {
             // ADD HL/IX/IY, rp[p]
             const lhs = xyReg === 'ix' ? this.ix : xyReg === 'iy' ? this.iy : this.hl;
@@ -1178,6 +1188,7 @@ export class Z80Cpu {
             case 3:
               // LD SP, HL/IX/IY
               this.sp = xyReg === 'ix' ? this.ix : xyReg === 'iy' ? this.iy : this.hl;
+              this.syncEntrySpOnExplicitLoad();
               break;
           }
         }
@@ -1394,6 +1405,7 @@ export class Z80Cpu {
             this.write16(this.fetch16(), this.getRP(p));
           } else {
             this.setRP(p, this.read16(this.fetch16()));
+            if (p === 3) this.syncEntrySpOnExplicitLoad();
           }
           break;
         case 4: {

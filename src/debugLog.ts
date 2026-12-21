@@ -56,6 +56,11 @@ export function hex16(val: number): string {
   return '&H' + (val & 0xffff).toString(16).toUpperCase().padStart(4, '0');
 }
 
+export function hexVram(val: number): string {
+  const a = val & 0x1ffff;
+  return '&H' + a.toString(16).toUpperCase().padStart(a > 0xffff ? 5 : 4, '0');
+}
+
 function formatTimestamp(): string {
   const now = new Date();
   const hh = String(now.getHours()).padStart(2, '0');

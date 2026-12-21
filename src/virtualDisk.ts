@@ -269,9 +269,24 @@ export function parseBinFile(
     }
 
     if (bytes.length > 0x8000) {
-      // 48KB or 64KB ROM
-      if (hasAbAt4000) {
-        const initAddr = bytes[0x4002] | (bytes[0x4003] << 8);
+      // >32KB..64KB ROM: either a plain 48KB/64KB ROM (AB header at file offset 0x4000 -> Page 1)
+      // or a 40KB/48KB/56KB/64KB MegaROM (AB header at file offset 0x0000 -> Page 1 &H4000,
+      // e.g. 56KB = 57344B = 7x8KB trimmed MegaROM with INIT >= &H4000).
+      const initAt4000 = hasAbAt4000 ? bytes[0x4002] | (bytes[0x4003] << 8) : 0;
+      const initAt0 = hasAbAt0 ? bytes[2] | (bytes[3] << 8) : 0;
+      const stmtAt0 = hasAbAt0 ? bytes[4] | (bytes[5] << 8) : 0;
+      const devAt0 = hasAbAt0 ? bytes[6] | (bytes[7] << 8) : 0;
+      const textAt0 = hasAbAt0 ? bytes[8] | (bytes[9] << 8) : 0;
+      const hasPage1Or2EntryAt0 =
+        (initAt0 >= 0x4000 && initAt0 < 0xc000) ||
+        (initAt0 === 0 &&
+          ((stmtAt0 >= 0x4000 && stmtAt0 < 0xc000) ||
+            (devAt0 >= 0x4000 && devAt0 < 0xc000) ||
+            (textAt0 >= 0x4000 && textAt0 < 0xc000)));
+      const hasValidPlainHeaderAt4000 =
+        hasAbAt4000 && (!hasAbAt0 || (initAt4000 >= 0x4000 && initAt4000 < 0xc000));
+
+      if (hasValidPlainHeaderAt4000) {
         return {
           name,
           relativePath,
@@ -284,15 +299,15 @@ export function parseBinFile(
           romHeaderOffset: 0x4000,
           startAddr: 0x0000,
           endAddr: Math.min(0xffff, bytes.length - 1),
-          execAddr: initAddr || 0x4010,
+          execAddr: initAt4000 || 0x4010,
           payloadOffset: 0,
           payloadLength: bytes.length,
         };
       }
       if (hasAbAt0) {
-        const initAddr = bytes[2] | (bytes[3] << 8);
-        if (bytes.length === 0x10000 && initAddr >= 0x4000) {
-          // 64KB ROM with "AB" only at offset 0 and INIT >= 0x4000 is typically a 64KB MegaROM
+        if (hasPage1Or2EntryAt0) {
+          // >32KB..64KB ROM with "AB" at offset 0 and Page 1/2 entry vector (&H4000..&HBFFF)
+          // maps file offset 0 at &H4000 and exceeds 32KB (Page 1+2), so it is a MegaROM.
           const detected = detectMegaRomMapper(bytes);
           return {
             name,
@@ -309,7 +324,7 @@ export function parseBinFile(
             romHeaderOffset: 0,
             startAddr: 0x4000,
             endAddr: 0xbfff,
-            execAddr: initAddr,
+            execAddr: initAt0 || 0x4000,
             payloadOffset: 0,
             payloadLength: bytes.length,
           };
@@ -321,12 +336,12 @@ export function parseBinFile(
           bytes,
           hasMsxHeader: false,
           isRom: true,
-          romKind: 'rom48',
+          romKind: bytes.length <= 0xc000 ? 'rom48' : 'rom64',
           isMegaRom: false,
           romHeaderOffset: 0,
           startAddr: 0x0000,
           endAddr: Math.min(0xffff, bytes.length - 1),
-          execAddr: initAddr || 0x0010,
+          execAddr: initAt0 || 0x0010,
           payloadOffset: 0,
           payloadLength: bytes.length,
         };
@@ -570,6 +585,63 @@ export function selectMainBasicFile(
   return null;
 }
 
+const MSX_DIR_RE = /(?:^|\/)msx[12tr+_a-z0-9-]*(?:\/|$)/i;
+const NON_MSX_DIR_RE =
+  /(?:^|\/)(?:pc-?6001|pc-?6601|p6(?:mk2|sr)?|pc-?8001|pc-?8801|pc-?98|mz-?\d+|x1|x68k|fm-?7|fm-?77|fm-?8|sg-?1000|sc-?3000|coleco|pasopia|pv-?1000|pv-?2000|fp-?1100|sord|m5|smc-?777|jr-?\d+|scv|gb|gbc|gba|nes|fc|sfc|md|pce|web|js|html)(?:\/|$)/i;
+
+/**
+ * Scores how likely a virtual disk entry belongs to MSX (rather than another
+ * retro platform such as PC-6001/MZ-700/SG-1000 bundled in a multi-platform ZIP).
+ * Higher scores indicate stronger MSX compatibility.
+ */
+export function scoreMsxFileCandidate(file: VirtualBinFile): number {
+  let score = 0;
+
+  if (file.relativePath) {
+    const normPath = file.relativePath.replace(/\\/g, '/');
+    const lastSlash = normPath.lastIndexOf('/');
+    const dirPart = lastSlash >= 0 ? normPath.slice(0, lastSlash + 1) : '';
+    if (dirPart) {
+      if (MSX_DIR_RE.test(dirPart)) {
+        score += 100;
+      } else if (NON_MSX_DIR_RE.test(dirPart)) {
+        score -= 100;
+      }
+    }
+  }
+
+  if (file.isRom) {
+    // Standard MSX cartridge ROM sizes are exact multiples of 8KB (8KB, 16KB, 32KB, 48KB, 64KB, 128KB...)
+    if (file.bytes.length >= 0x2000 && file.bytes.length % 0x2000 === 0) {
+      score += 30;
+    }
+    const off = file.romHeaderOffset ?? -1;
+    if (off >= 0 && file.bytes.length >= off + 16) {
+      const headerAddr = (file.startAddr + off) & 0xffff;
+      const initAddr = file.bytes[off + 2] | (file.bytes[off + 3] << 8);
+      if (initAddr >= headerAddr + 4 && initAddr < headerAddr + 10) {
+        // 4-byte "AB" + INIT header (e.g. NEC PC-6001 ROM with INIT=&H4004) overlaps MSX STMT/DEV/TEXT slots
+        score -= 40;
+      } else if (initAddr === 0 || initAddr >= headerAddr + 16) {
+        score += 25;
+      }
+      // MSX 16-byte ROM header reserves bytes +10..+15 as 0x00
+      let reservedAllZero = true;
+      for (let i = 10; i < 16; i++) {
+        if (file.bytes[off + i] !== 0) {
+          reservedAllZero = false;
+          break;
+        }
+      }
+      if (reservedAllZero) {
+        score += 20;
+      }
+    }
+  }
+
+  return score;
+}
+
 /**
  * Selects the best binary entry file when an archive contains only .BIN files (no .BAS).
  * Prefers named entry binaries and genuine RAM-executable MSX 0xFE binaries over VRAM dumps.
@@ -592,12 +664,17 @@ export function selectMainBinFile(
     if (stemMatch) return stemMatch;
   }
 
-  // Prefer MSX cartridge ROMs (.ROM/.MX1/.MX2, standard ROMs and MegaROMs)
-  const standardRoms = bins.filter((f) => f.isRom && !f.isMegaRom);
+  // Prefer MSX cartridge ROMs (.ROM/.MX1/.MX2, standard ROMs and MegaROMs),
+  // ranking genuine MSX ROMs ahead of non-MSX .ROM files in multi-platform archives.
+  const standardRoms = bins
+    .filter((f) => f.isRom && !f.isMegaRom)
+    .sort((a, b) => scoreMsxFileCandidate(b) - scoreMsxFileCandidate(a));
   if (standardRoms.length > 0) {
     return standardRoms[0];
   }
-  const megaRoms = bins.filter((f) => f.isRom && f.isMegaRom);
+  const megaRoms = bins
+    .filter((f) => f.isRom && f.isMegaRom)
+    .sort((a, b) => scoreMsxFileCandidate(b) - scoreMsxFileCandidate(a));
   if (megaRoms.length > 0) {
     return megaRoms[0];
   }
@@ -621,7 +698,9 @@ export function selectMainBinFile(
     return ramExecutables[0];
   }
 
-  const anyRoms = bins.filter((f) => f.isRom);
+  const anyRoms = bins
+    .filter((f) => f.isRom)
+    .sort((a, b) => scoreMsxFileCandidate(b) - scoreMsxFileCandidate(a));
   if (anyRoms.length > 0) {
     return anyRoms[0];
   }
