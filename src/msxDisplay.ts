@@ -639,6 +639,10 @@ export class MsxDisplay {
   private vramExtendedColor = false;
   private vramBank12PatWritten = false;
   private vramBank12ColWritten = false;
+  private vramPage2WriteCount = 0;
+  private vramPage2ZeroCount = 0;
+  private vramPage2LastZeroSource = 'none';
+  private vramPage2ZeroContext = 'vpoke';
 
   // TMS9918A / V9938 VDP I/O port state (ports 0x98 data, 0x99 control/status, 0x9A palette, 0x9B indirect)
   private vdpAddr = 0;
@@ -1844,6 +1848,10 @@ export class MsxDisplay {
     this.printNameTableBase = 0x1800;
     this.resetPalette();
     this.vram.fill(0);
+    this.vramPage2WriteCount = 0;
+    this.vramPage2ZeroCount = 0;
+    this.vramPage2LastZeroSource = 'none';
+    this.vramPage2ZeroContext = 'vpoke';
     this.initVram();
     this.initSprites();
     this.graphicTextOverlays = [];
@@ -2730,6 +2738,17 @@ export class MsxDisplay {
       const pageBase = this.getActiveVramPageBase();
       const bytesPerLine = this.screenMode <= 6 ? 128 : 256;
       const clearLen = this.gfxHeight * bytesPerLine;
+      if (pageBase >= 0x10000 && pageBase < 0x18000) {
+        let clearedNz = 0;
+        const end = Math.min(0x18000, pageBase + clearLen);
+        for (let i = pageBase; i < end; i++) {
+          if (this.vram[i] !== 0) clearedNz++;
+        }
+        if (clearedNz > 0) {
+          this.vramPage2ZeroCount += clearedNz;
+          this.vramPage2LastZeroSource = `CLS(ap=${this.activePage},nz=${clearedNz})`;
+        }
+      }
       this.vram.fill(0, pageBase, pageBase + clearLen);
     } else {
       // Fill active VRAM name table with space (0x20) without wiping custom tiles/fonts
@@ -2783,14 +2802,33 @@ export class MsxDisplay {
       this.vpoke(a, val);
       return;
     }
-    this.vram[a] = Math.floor(val) & 0xff;
+    const v128 = Math.floor(val) & 0xff;
+    const prev128 = this.vram[a];
+    this.vram[a] = v128;
+    if (a >= 0x10000 && a < 0x18000) {
+      if (v128 !== 0) {
+        this.vramPage2WriteCount++;
+      } else if (prev128 !== 0) {
+        this.vramPage2ZeroCount++;
+        this.vramPage2LastZeroSource = this.vramPage2ZeroContext;
+      }
+    }
     this.vramCustomized = true;
   }
 
   public vpoke(addr: number, val: number): void {
     const a = this.normalizeVramAddr(addr);
     const v = Math.floor(val) & 0xff;
+    const prev = this.vram[a];
     this.vram[a] = v;
+    if (a >= 0x10000 && a < 0x18000) {
+      if (v !== 0) {
+        this.vramPage2WriteCount++;
+      } else if (prev !== 0) {
+        this.vramPage2ZeroCount++;
+        this.vramPage2LastZeroSource = this.vramPage2ZeroContext;
+      }
+    }
 
     // MSX2/2+ bitmap modes (SCREEN 5..12): decode VRAM byte directly into gfxPages framebuffer,
     // and sync writes to the Mode 2 Sprite Attribute Table (&H7600..&H767F or &HFA00..&HFA7F).
@@ -3268,31 +3306,41 @@ export class MsxDisplay {
 
   private syncBitmapPixelToVram(pageIdx: number, x: number, y: number, color: number): void {
     let addr = -1;
+    let prevVal = 0;
     let nextVal = 0;
     if (this.screenMode === 5) {
       addr = ((pageIdx & 0x03) * 0x8000 + (y & 0xff) * 128 + (x >> 1)) & 0x1ffff;
-      const cur = this.vram[addr];
+      prevVal = this.vram[addr];
       const c = color & 0x0f;
-      nextVal = (x & 1) === 0 ? (cur & 0x0f) | (c << 4) : (cur & 0xf0) | c;
+      nextVal = (x & 1) === 0 ? (prevVal & 0x0f) | (c << 4) : (prevVal & 0xf0) | c;
       this.vram[addr] = nextVal;
     } else if (this.screenMode === 6) {
       addr = ((pageIdx & 0x03) * 0x8000 + (y & 0xff) * 128 + (x >> 2)) & 0x1ffff;
       const shift = (3 - (x & 3)) * 2;
-      const cur = this.vram[addr];
-      nextVal = (cur & ~(0x03 << shift)) | ((color & 0x03) << shift);
+      prevVal = this.vram[addr];
+      nextVal = (prevVal & ~(0x03 << shift)) | ((color & 0x03) << shift);
       this.vram[addr] = nextVal;
     } else if (this.screenMode === 7) {
       addr = ((pageIdx & 0x01) * 0x10000 + (y & 0xff) * 256 + (x >> 1)) & 0x1ffff;
-      const cur = this.vram[addr];
+      prevVal = this.vram[addr];
       const c = color & 0x0f;
-      nextVal = (x & 1) === 0 ? (cur & 0x0f) | (c << 4) : (cur & 0xf0) | c;
+      nextVal = (x & 1) === 0 ? (prevVal & 0x0f) | (c << 4) : (prevVal & 0xf0) | c;
       this.vram[addr] = nextVal;
     } else if (this.screenMode >= 8) {
       addr = ((pageIdx & 0x01) * 0x10000 + (y & 0xff) * 256 + (x & 0xff)) & 0x1ffff;
+      prevVal = this.vram[addr];
       nextVal = color & 0xff;
       this.vram[addr] = nextVal;
     }
     if (addr >= 0) {
+      if (addr >= 0x10000 && addr < 0x18000) {
+        if (nextVal !== 0) {
+          this.vramPage2WriteCount++;
+        } else if (prevVal !== 0) {
+          this.vramPage2ZeroCount++;
+          this.vramPage2LastZeroSource = this.vramPage2ZeroContext;
+        }
+      }
       this.syncSpriteAttrByte(addr, nextVal);
     }
   }
@@ -3377,16 +3425,18 @@ export class MsxDisplay {
     }
 
     if (xfer.ix >= xfer.nx || xfer.curX < 0 || xfer.curX >= w) {
+      const maxY = (pageMask + 1) * 256;
       xfer.ix = 0;
       xfer.curX = xfer.startX;
       xfer.iy += 1;
-      xfer.curY = (xfer.curY + xfer.stepY) & 0x3ff;
+      const nextY = xfer.curY + xfer.stepY;
+      xfer.curY = nextY & 0x3ff;
       this.vdpRegs[38] = xfer.curY & 0xff;
       this.vdpRegs[39] = (xfer.curY >> 8) & 0x03;
-      const remNy = Math.max(0, xfer.ny - xfer.iy);
+      const remNy = Math.max(0, xfer.ny - xfer.iy) & 0x3ff;
       this.vdpRegs[42] = remNy & 0xff;
       this.vdpRegs[43] = (remNy >> 8) & 0x03;
-      if (xfer.iy >= xfer.ny) {
+      if (xfer.iy >= xfer.ny || nextY < 0 || nextY >= maxY) {
         this.vdpCmdTransfer = null;
       }
     }
@@ -3396,19 +3446,21 @@ export class MsxDisplay {
     const xfer = this.vdpCmdTransfer;
     if (!xfer || xfer.kind !== 'LMCM') return;
     const w = this.gfxWidth;
+    const maxY = (this.getVdpPageMask() + 1) * 256;
     xfer.ix += 1;
     xfer.curX += xfer.stepX;
     if (xfer.ix >= xfer.nx || xfer.curX < 0 || xfer.curX >= w) {
       xfer.ix = 0;
       xfer.curX = xfer.startX;
       xfer.iy += 1;
-      xfer.curY = (xfer.curY + xfer.stepY) & 0x3ff;
+      const nextY = xfer.curY + xfer.stepY;
+      xfer.curY = nextY & 0x3ff;
       this.vdpRegs[34] = xfer.curY & 0xff;
       this.vdpRegs[35] = (xfer.curY >> 8) & 0x03;
-      const remNy = Math.max(0, xfer.ny - xfer.iy);
+      const remNy = Math.max(0, xfer.ny - xfer.iy) & 0x3ff;
       this.vdpRegs[42] = remNy & 0xff;
       this.vdpRegs[43] = (remNy >> 8) & 0x03;
-      if (xfer.iy >= xfer.ny) {
+      if (xfer.iy >= xfer.ny || nextY < 0 || nextY >= maxY) {
         this.vdpCmdTransfer = null;
         return;
       }
@@ -3446,6 +3498,26 @@ export class MsxDisplay {
       counts[p] = nz;
     }
     return counts;
+  }
+
+  public getVramPage2WriteCount(): number {
+    return this.vramPage2WriteCount;
+  }
+
+  public setVramPage2ZeroContext(ctx: string): void {
+    this.vramPage2ZeroContext = ctx;
+  }
+
+  public getVramPage2Diagnostics(): {
+    nonZeroWrites: number;
+    zeroOverwrites: number;
+    lastZeroSource: string;
+  } {
+    return {
+      nonZeroWrites: this.vramPage2WriteCount,
+      zeroOverwrites: this.vramPage2ZeroCount,
+      lastZeroSource: this.vramPage2LastZeroSource,
+    };
   }
 
   /**
@@ -3570,6 +3642,7 @@ export class MsxDisplay {
 
     const xMask = w > 256 ? 0x1ff : 0xff;
     const yHiMask = pageMask > 1 ? 0x03 : 0x01;
+    const maxY = (pageMask + 1) * 256;
     const sx = (r[32] | ((r[33] & 0x01) << 8)) & xMask;
     const sy = r[34] | ((r[35] & yHiMask) << 8);
     const dx = (r[36] | ((r[37] & 0x01) << 8)) & xMask;
@@ -3581,16 +3654,20 @@ export class MsxDisplay {
 
     const stepX = (arg & 0x04) !== 0 ? -1 : 1; // DIX: 0=right, 1=left
     const stepY = (arg & 0x08) !== 0 ? -1 : 1; // DIY: 0=down, 1=up
+    const mxs = (arg & 0x10) !== 0; // MXS: 1 = Expansion VRAM source (absent on 128KB MSX2)
+    const mxd = (arg & 0x20) !== 0; // MXD: 1 = Expansion VRAM dest (absent on 128KB MSX2)
 
     switch (cmd) {
       case 0x04: {
         // POINT: read pixel at (SX, SY) into CLR (S#7)
-        this.vdpRegs[44] = this.readVdpCmdPixel(sx, sy);
+        this.vdpRegs[44] = mxs ? 0 : this.readVdpCmdPixel(sx, sy);
         break;
       }
       case 0x05: {
         // PSET: plot single pixel at (DX, DY)
-        this.writeVdpCmdPixel(dx, dy, clr, lo);
+        if (!mxd) {
+          this.writeVdpCmdPixel(dx, dy, clr, lo);
+        }
         break;
       }
       case 0x06: {
@@ -3620,19 +3697,21 @@ export class MsxDisplay {
         let err = maj >> 1;
 
         for (let i = 0; i <= maj; i++) {
-          if (x < 0 || x >= w) break;
-          this.writeVdpCmdPixel(x, y, clr, lo);
+          if (x < 0 || x >= w || y < 0 || y >= maxY) break;
+          if (!mxd) {
+            this.writeVdpCmdPixel(x, y, clr, lo);
+          }
           if (i === maj) break;
           if (!majAxisY) {
             x += stepX;
           } else {
-            y = (y + stepY) & 0x3ff;
+            y += stepY;
           }
           err += min;
           if (err >= maj) {
             err -= maj;
             if (!majAxisY) {
-              y = (y + stepY) & 0x3ff;
+              y += stepY;
             } else {
               x += stepX;
             }
@@ -3644,16 +3723,17 @@ export class MsxDisplay {
         // LMMV: Logical rectangle fill (pixel-level CLR & LO)
         const nx = rawNx === 0 ? w : rawNx;
         const ny = rawNy === 0 ? 1024 : rawNy;
+        const effNy = Math.min(ny, stepY > 0 ? maxY - dy : dy + 1);
         if (this.graphicTextOverlays.length > 0 || this.vectorLineOverlays.length > 0) {
           const rx0 = stepX > 0 ? dx : Math.max(0, dx - nx + 1);
           const rw = stepX > 0 ? Math.max(0, Math.min(nx, w - dx)) : Math.max(0, dx - rx0 + 1);
           if (rw > 0) {
             const p0 = (dy >> 8) & pageMask;
-            const endY = (dy + (ny - 1) * stepY) & 0x3ff;
-            if (ny <= 256 && ((endY >> 8) & pageMask) === p0) {
+            const endY = dy + (effNy - 1) * stepY;
+            if (effNy <= 256 && ((endY >> 8) & pageMask) === p0) {
               const ry0 = Math.min(dy & 0xff, endY & 0xff);
-              this.invalidateGraphicTextOverlays(p0, rx0, ry0, rw, ny);
-              this.invalidateVectorLinesInRect(p0, rx0, ry0, rw, ny);
+              this.invalidateGraphicTextOverlays(p0, rx0, ry0, rw, effNy);
+              this.invalidateVectorLinesInRect(p0, rx0, ry0, rw, effNy);
             } else {
               for (let p = 0; p <= pageMask; p++) {
                 this.invalidateGraphicTextOverlays(p, rx0, 0, rw, 256);
@@ -3662,31 +3742,39 @@ export class MsxDisplay {
             }
           }
         }
-        for (let iy = 0; iy < ny; iy++) {
-          const y = (dy + iy * stepY) & 0x3ff;
-          for (let ix = 0; ix < nx; ix++) {
-            const x = dx + ix * stepX;
-            if (x < 0 || x >= w) break;
-            this.writeVdpCmdPixel(x, y, clr, lo);
+        if (!mxd) {
+          for (let iy = 0; iy < effNy; iy++) {
+            const y = dy + iy * stepY;
+            for (let ix = 0; ix < nx; ix++) {
+              const x = dx + ix * stepX;
+              if (x < 0 || x >= w) break;
+              this.writeVdpCmdPixel(x, y, clr, lo);
+            }
           }
         }
-        const endDy = (dy + ny * stepY) & 0x3ff;
+        const endDy = (dy + effNy * stepY) & 0x3ff;
+        const remNy = (ny - effNy) & 0x3ff;
         r[38] = endDy & 0xff;
         r[39] = (endDy >> 8) & 0x03;
-        r[42] = 0;
-        r[43] = 0;
+        r[42] = remNy & 0xff;
+        r[43] = (remNy >> 8) & 0x03;
         break;
       }
       case 0x09: {
         // LMMM: Logical VRAM-to-VRAM rectangle copy (pixel-level with LO)
         const nx = rawNx === 0 ? w : rawNx;
         const ny = rawNy === 0 ? 1024 : rawNy;
+        const effNy = Math.min(
+          ny,
+          stepY > 0 ? maxY - sy : sy + 1,
+          stepY > 0 ? maxY - dy : dy + 1
+        );
         let copiedOverlays: GraphicTextOverlay[] = [];
         let copyDstPage = 0;
         let copyDeltaX = 0;
         let copyDeltaY = 0;
         let copyTransparent = false;
-        if (this.graphicTextOverlays.length > 0 || this.vectorLineOverlays.length > 0) {
+        if (!mxd && (this.graphicTextOverlays.length > 0 || this.vectorLineOverlays.length > 0)) {
           const sx0 = stepX > 0 ? sx : Math.max(0, sx - nx + 1);
           const dx0 = stepX > 0 ? dx : Math.max(0, dx - nx + 1);
           const rw = Math.min(
@@ -3695,21 +3783,21 @@ export class MsxDisplay {
           );
           const sp0 = (sy >> 8) & pageMask;
           const dp0 = (dy >> 8) & pageMask;
-          const endSy = (sy + (ny - 1) * stepY) & 0x3ff;
-          const endDy = (dy + (ny - 1) * stepY) & 0x3ff;
-          if (rw > 0 && ny <= 256 && ((endSy >> 8) & pageMask) === sp0 && ((endDy >> 8) & pageMask) === dp0) {
+          const endSy = sy + (effNy - 1) * stepY;
+          const endDy = dy + (effNy - 1) * stepY;
+          if (rw > 0 && effNy <= 256 && ((endSy >> 8) & pageMask) === sp0 && ((endDy >> 8) & pageMask) === dp0) {
             const sy0 = Math.min(sy & 0xff, endSy & 0xff);
             const dy0 = Math.min(dy & 0xff, endDy & 0xff);
             const canCopy = lo === 0 || lo === 2 || lo === 8 || lo === 10;
             copyTransparent = lo === 2 || lo === 8 || lo === 10;
             if (canCopy) {
-              copiedOverlays = this.collectGraphicTextOverlaysInRect(sp0, sx0, sy0, rw, ny);
+              copiedOverlays = this.collectGraphicTextOverlaysInRect(sp0, sx0, sy0, rw, effNy);
               copyDstPage = dp0;
               copyDeltaX = dx0 - sx0;
               copyDeltaY = dy0 - sy0;
             }
-            this.invalidateGraphicTextOverlays(dp0, dx0, dy0, rw, ny);
-            this.invalidateVectorLinesInRect(dp0, dx0, dy0, rw, ny);
+            this.invalidateGraphicTextOverlays(dp0, dx0, dy0, rw, effNy);
+            this.invalidateVectorLinesInRect(dp0, dx0, dy0, rw, effNy);
           } else if (rw > 0) {
             for (let p = 0; p <= pageMask; p++) {
               this.invalidateGraphicTextOverlays(p, dx0, 0, rw, 256);
@@ -3717,15 +3805,17 @@ export class MsxDisplay {
             }
           }
         }
-        for (let iy = 0; iy < ny; iy++) {
-          const curSy = (sy + iy * stepY) & 0x3ff;
-          const curDy = (dy + iy * stepY) & 0x3ff;
-          for (let ix = 0; ix < nx; ix++) {
-            const curSx = sx + ix * stepX;
-            const curDx = dx + ix * stepX;
-            if (curSx < 0 || curSx >= w || curDx < 0 || curDx >= w) break;
-            const srcColor = this.readVdpCmdPixel(curSx, curSy);
-            this.writeVdpCmdPixel(curDx, curDy, srcColor, lo);
+        if (!mxd) {
+          for (let iy = 0; iy < effNy; iy++) {
+            const curSy = sy + iy * stepY;
+            const curDy = dy + iy * stepY;
+            for (let ix = 0; ix < nx; ix++) {
+              const curSx = sx + ix * stepX;
+              const curDx = dx + ix * stepX;
+              if (curSx < 0 || curSx >= w || curDx < 0 || curDx >= w) break;
+              const srcColor = mxs ? 0 : this.readVdpCmdPixel(curSx, curSy);
+              this.writeVdpCmdPixel(curDx, curDy, srcColor, lo);
+            }
           }
         }
         if (copiedOverlays.length > 0) {
@@ -3737,30 +3827,32 @@ export class MsxDisplay {
             copyTransparent
           );
         }
-        const endSy = (sy + ny * stepY) & 0x3ff;
-        const endDy = (dy + ny * stepY) & 0x3ff;
+        const endSy = (sy + effNy * stepY) & 0x3ff;
+        const endDy = (dy + effNy * stepY) & 0x3ff;
+        const remNy = (ny - effNy) & 0x3ff;
         r[34] = endSy & 0xff;
         r[35] = (endSy >> 8) & 0x03;
         r[38] = endDy & 0xff;
         r[39] = (endDy >> 8) & 0x03;
-        r[42] = 0;
-        r[43] = 0;
+        r[42] = remNy & 0xff;
+        r[43] = (remNy >> 8) & 0x03;
         break;
       }
       case 0x0c: {
         // HMMV: High-speed rectangle fill (byte-packed CLR, no logical op)
         const nx = rawNx === 0 ? w : rawNx;
         const ny = rawNy === 0 ? 1024 : rawNy;
-        if (this.graphicTextOverlays.length > 0 || this.vectorLineOverlays.length > 0) {
+        const effNy = Math.min(ny, stepY > 0 ? maxY - dy : dy + 1);
+        if (!mxd && (this.graphicTextOverlays.length > 0 || this.vectorLineOverlays.length > 0)) {
           const rx0 = stepX > 0 ? dx : Math.max(0, dx - nx + 1);
           const rw = stepX > 0 ? Math.max(0, Math.min(nx, w - dx)) : Math.max(0, dx - rx0 + 1);
           if (rw > 0) {
             const p0 = (dy >> 8) & pageMask;
-            const endY = (dy + (ny - 1) * stepY) & 0x3ff;
-            if (ny <= 256 && ((endY >> 8) & pageMask) === p0) {
+            const endY = dy + (effNy - 1) * stepY;
+            if (effNy <= 256 && ((endY >> 8) & pageMask) === p0) {
               const ry0 = Math.min(dy & 0xff, endY & 0xff);
-              this.invalidateGraphicTextOverlays(p0, rx0, ry0, rw, ny);
-              this.invalidateVectorLinesInRect(p0, rx0, ry0, rw, ny);
+              this.invalidateGraphicTextOverlays(p0, rx0, ry0, rw, effNy);
+              this.invalidateVectorLinesInRect(p0, rx0, ry0, rw, effNy);
             } else {
               for (let p = 0; p <= pageMask; p++) {
                 this.invalidateGraphicTextOverlays(p, rx0, 0, rw, 256);
@@ -3774,39 +3866,42 @@ export class MsxDisplay {
         const ppb = is4bpp ? 2 : is2bpp ? 4 : 1;
         const alignMask = ~(ppb - 1);
         const alignedDx = dx & alignMask;
-        const alignedNx = (rawNx === 0 ? w : (rawNx & alignMask)) || w;
+        const alignedNx = rawNx === 0 ? w : Math.max(ppb, rawNx & alignMask);
         const hiNibble = (clr >> 4) & 0x0f;
         const loNibble = clr & 0x0f;
 
-        for (let iy = 0; iy < ny; iy++) {
-          const y = (dy + iy * stepY) & 0x3ff;
-          const pageIdx = (y >> 8) & pageMask;
-          const localY = y & 0xff;
-          const page = this.gfxPages[pageIdx];
-          const rowOff = localY * w;
-          for (let ix = 0; ix < alignedNx; ix += ppb) {
-            const baseX = alignedDx + ix * stepX;
-            if (baseX < 0 || baseX >= w) break;
-            for (let p = 0; p < ppb; p++) {
-              const x = baseX + p;
-              let px: number;
-              if (is4bpp) {
-                px = p === 0 ? hiNibble : loNibble;
-              } else if (is2bpp) {
-                px = (clr >> ((3 - p) * 2)) & 0x03;
-              } else {
-                px = clr;
+        if (!mxd) {
+          for (let iy = 0; iy < effNy; iy++) {
+            const y = dy + iy * stepY;
+            const pageIdx = (y >> 8) & pageMask;
+            const localY = y & 0xff;
+            const page = this.gfxPages[pageIdx];
+            const rowOff = localY * w;
+            for (let ix = 0; ix < alignedNx; ix += ppb) {
+              const baseX = alignedDx + ix * stepX;
+              if (baseX < 0 || baseX >= w) break;
+              for (let p = 0; p < ppb; p++) {
+                const x = baseX + p;
+                let px: number;
+                if (is4bpp) {
+                  px = p === 0 ? hiNibble : loNibble;
+                } else if (is2bpp) {
+                  px = (clr >> ((3 - p) * 2)) & 0x03;
+                } else {
+                  px = clr;
+                }
+                page[rowOff + x] = px;
+                this.syncBitmapPixelToVram(pageIdx, x, localY, px);
               }
-              page[rowOff + x] = px;
-              this.syncBitmapPixelToVram(pageIdx, x, localY, px);
             }
           }
         }
-        const endDy = (dy + ny * stepY) & 0x3ff;
+        const endDy = (dy + effNy * stepY) & 0x3ff;
+        const remNy = (ny - effNy) & 0x3ff;
         r[38] = endDy & 0xff;
         r[39] = (endDy >> 8) & 0x03;
-        r[42] = 0;
-        r[43] = 0;
+        r[42] = remNy & 0xff;
+        r[43] = (remNy >> 8) & 0x03;
         break;
       }
       case 0x0d: {
@@ -3815,13 +3910,18 @@ export class MsxDisplay {
         const alignMask = ~(ppb - 1);
         const alignedSx = sx & alignMask;
         const alignedDx = dx & alignMask;
-        const nx = (rawNx === 0 ? w : (rawNx & alignMask)) || w;
+        const nx = rawNx === 0 ? w : Math.max(ppb, rawNx & alignMask);
         const ny = rawNy === 0 ? 1024 : rawNy;
+        const effNy = Math.min(
+          ny,
+          stepY > 0 ? maxY - sy : sy + 1,
+          stepY > 0 ? maxY - dy : dy + 1
+        );
         let copiedOverlays: GraphicTextOverlay[] = [];
         let copyDstPage = 0;
         let copyDeltaX = 0;
         let copyDeltaY = 0;
-        if (this.graphicTextOverlays.length > 0 || this.vectorLineOverlays.length > 0) {
+        if (!mxd && (this.graphicTextOverlays.length > 0 || this.vectorLineOverlays.length > 0)) {
           const sx0 = stepX > 0 ? alignedSx : Math.max(0, alignedSx - nx + ppb);
           const dx0 = stepX > 0 ? alignedDx : Math.max(0, alignedDx - nx + ppb);
           const rw = Math.min(
@@ -3830,17 +3930,17 @@ export class MsxDisplay {
           );
           const sp0 = (sy >> 8) & pageMask;
           const dp0 = (dy >> 8) & pageMask;
-          const endSy = (sy + (ny - 1) * stepY) & 0x3ff;
-          const endDy = (dy + (ny - 1) * stepY) & 0x3ff;
-          if (rw > 0 && ny <= 256 && ((endSy >> 8) & pageMask) === sp0 && ((endDy >> 8) & pageMask) === dp0) {
+          const endSy = sy + (effNy - 1) * stepY;
+          const endDy = dy + (effNy - 1) * stepY;
+          if (rw > 0 && effNy <= 256 && ((endSy >> 8) & pageMask) === sp0 && ((endDy >> 8) & pageMask) === dp0) {
             const sy0 = Math.min(sy & 0xff, endSy & 0xff);
             const dy0 = Math.min(dy & 0xff, endDy & 0xff);
-            copiedOverlays = this.collectGraphicTextOverlaysInRect(sp0, sx0, sy0, rw, ny);
+            copiedOverlays = this.collectGraphicTextOverlaysInRect(sp0, sx0, sy0, rw, effNy);
             copyDstPage = dp0;
             copyDeltaX = dx0 - sx0;
             copyDeltaY = dy0 - sy0;
-            this.invalidateGraphicTextOverlays(dp0, dx0, dy0, rw, ny);
-            this.invalidateVectorLinesInRect(dp0, dx0, dy0, rw, ny);
+            this.invalidateGraphicTextOverlays(dp0, dx0, dy0, rw, effNy);
+            this.invalidateVectorLinesInRect(dp0, dx0, dy0, rw, effNy);
           } else if (rw > 0) {
             for (let p = 0; p <= pageMask; p++) {
               this.invalidateGraphicTextOverlays(p, dx0, 0, rw, 256);
@@ -3848,38 +3948,41 @@ export class MsxDisplay {
             }
           }
         }
-        for (let iy = 0; iy < ny; iy++) {
-          const curSy = (sy + iy * stepY) & 0x3ff;
-          const curDy = (dy + iy * stepY) & 0x3ff;
-          const dstPageIdx = (curDy >> 8) & pageMask;
-          const dstLocalY = curDy & 0xff;
-          const srcPage = this.gfxPages[(curSy >> 8) & pageMask];
-          const dstPage = this.gfxPages[dstPageIdx];
-          const srcRow = (curSy & 0xff) * w;
-          const dstRow = dstLocalY * w;
-          for (let ix = 0; ix < nx; ix += ppb) {
-            const curSx = alignedSx + ix * stepX;
-            const curDx = alignedDx + ix * stepX;
-            if (curSx < 0 || curSx >= w || curDx < 0 || curDx >= w) break;
-            for (let p = 0; p < ppb; p++) {
-              const val = srcPage[srcRow + curSx + p];
-              const px = val >= 0 ? val : (this.bgColor & colorMask);
-              dstPage[dstRow + curDx + p] = px;
-              this.syncBitmapPixelToVram(dstPageIdx, curDx + p, dstLocalY, px);
+        if (!mxd) {
+          for (let iy = 0; iy < effNy; iy++) {
+            const curSy = sy + iy * stepY;
+            const curDy = dy + iy * stepY;
+            const dstPageIdx = (curDy >> 8) & pageMask;
+            const dstLocalY = curDy & 0xff;
+            const srcPage = this.gfxPages[(curSy >> 8) & pageMask];
+            const dstPage = this.gfxPages[dstPageIdx];
+            const srcRow = (curSy & 0xff) * w;
+            const dstRow = dstLocalY * w;
+            for (let ix = 0; ix < nx; ix += ppb) {
+              const curSx = alignedSx + ix * stepX;
+              const curDx = alignedDx + ix * stepX;
+              if (curSx < 0 || curSx >= w || curDx < 0 || curDx >= w) break;
+              for (let p = 0; p < ppb; p++) {
+                const val = mxs ? 0 : srcPage[srcRow + curSx + p];
+                const px = val >= 0 ? val : (this.bgColor & colorMask);
+                dstPage[dstRow + curDx + p] = px;
+                this.syncBitmapPixelToVram(dstPageIdx, curDx + p, dstLocalY, px);
+              }
             }
           }
         }
         if (copiedOverlays.length > 0) {
           this.restoreCopiedGraphicTextOverlays(copiedOverlays, copyDstPage, copyDeltaX, copyDeltaY, false);
         }
-        const endSy = (sy + ny * stepY) & 0x3ff;
-        const endDy = (dy + ny * stepY) & 0x3ff;
+        const endSy = (sy + effNy * stepY) & 0x3ff;
+        const endDy = (dy + effNy * stepY) & 0x3ff;
+        const remNy = (ny - effNy) & 0x3ff;
         r[34] = endSy & 0xff;
         r[35] = (endSy >> 8) & 0x03;
         r[38] = endDy & 0xff;
         r[39] = (endDy >> 8) & 0x03;
-        r[42] = 0;
-        r[43] = 0;
+        r[42] = remNy & 0xff;
+        r[43] = (remNy >> 8) & 0x03;
         break;
       }
       case 0x0e: {
@@ -3888,24 +3991,29 @@ export class MsxDisplay {
         const alignMask = ~(ppb - 1);
         const alignedDx = dx & alignMask;
         const ny = rawNy === 0 ? 1024 : rawNy;
+        const effNy = Math.min(
+          ny,
+          stepY > 0 ? maxY - sy : sy + 1,
+          stepY > 0 ? maxY - dy : dy + 1
+        );
         const xCount = stepX > 0 ? Math.max(0, w - alignedDx) : Math.max(0, alignedDx + ppb);
         let copiedOverlays: GraphicTextOverlay[] = [];
         let copyDstPage = 0;
         let copyDeltaY = 0;
-        if ((this.graphicTextOverlays.length > 0 || this.vectorLineOverlays.length > 0) && xCount > 0) {
+        if (!mxd && (this.graphicTextOverlays.length > 0 || this.vectorLineOverlays.length > 0) && xCount > 0) {
           const rx0 = stepX > 0 ? alignedDx : 0;
           const sp0 = (sy >> 8) & pageMask;
           const dp0 = (dy >> 8) & pageMask;
-          const endSy = (sy + (ny - 1) * stepY) & 0x3ff;
-          const endDy = (dy + (ny - 1) * stepY) & 0x3ff;
-          if (ny <= 256 && ((endSy >> 8) & pageMask) === sp0 && ((endDy >> 8) & pageMask) === dp0) {
+          const endSy = sy + (effNy - 1) * stepY;
+          const endDy = dy + (effNy - 1) * stepY;
+          if (effNy <= 256 && ((endSy >> 8) & pageMask) === sp0 && ((endDy >> 8) & pageMask) === dp0) {
             const sy0 = Math.min(sy & 0xff, endSy & 0xff);
             const dy0 = Math.min(dy & 0xff, endDy & 0xff);
-            copiedOverlays = this.collectGraphicTextOverlaysInRect(sp0, rx0, sy0, xCount, ny);
+            copiedOverlays = this.collectGraphicTextOverlaysInRect(sp0, rx0, sy0, xCount, effNy);
             copyDstPage = dp0;
             copyDeltaY = dy0 - sy0;
-            this.invalidateGraphicTextOverlays(dp0, rx0, dy0, xCount, ny);
-            this.invalidateVectorLinesInRect(dp0, rx0, dy0, xCount, ny);
+            this.invalidateGraphicTextOverlays(dp0, rx0, dy0, xCount, effNy);
+            this.invalidateVectorLinesInRect(dp0, rx0, dy0, xCount, effNy);
           } else {
             for (let p = 0; p <= pageMask; p++) {
               this.invalidateGraphicTextOverlays(p, rx0, 0, xCount, 256);
@@ -3913,38 +4021,41 @@ export class MsxDisplay {
             }
           }
         }
-        for (let iy = 0; iy < ny; iy++) {
-          const curSy = (sy + iy * stepY) & 0x3ff;
-          const curDy = (dy + iy * stepY) & 0x3ff;
-          const dstPageIdx = (curDy >> 8) & pageMask;
-          const dstLocalY = curDy & 0xff;
-          const srcPage = this.gfxPages[(curSy >> 8) & pageMask];
-          const dstPage = this.gfxPages[dstPageIdx];
-          const srcRow = (curSy & 0xff) * w;
-          const dstRow = dstLocalY * w;
-          for (let ix = 0; ix < xCount; ix += ppb) {
-            const baseX = alignedDx + ix * stepX;
-            if (baseX < 0 || baseX >= w) break;
-            for (let p = 0; p < ppb; p++) {
-              const x = baseX + p;
-              const val = srcPage[srcRow + x];
-              const px = val >= 0 ? val : (this.bgColor & colorMask);
-              dstPage[dstRow + x] = px;
-              this.syncBitmapPixelToVram(dstPageIdx, x, dstLocalY, px);
+        if (!mxd) {
+          for (let iy = 0; iy < effNy; iy++) {
+            const curSy = sy + iy * stepY;
+            const curDy = dy + iy * stepY;
+            const dstPageIdx = (curDy >> 8) & pageMask;
+            const dstLocalY = curDy & 0xff;
+            const srcPage = this.gfxPages[(curSy >> 8) & pageMask];
+            const dstPage = this.gfxPages[dstPageIdx];
+            const srcRow = (curSy & 0xff) * w;
+            const dstRow = dstLocalY * w;
+            for (let ix = 0; ix < xCount; ix += ppb) {
+              const baseX = alignedDx + ix * stepX;
+              if (baseX < 0 || baseX >= w) break;
+              for (let p = 0; p < ppb; p++) {
+                const x = baseX + p;
+                const val = mxs ? 0 : srcPage[srcRow + x];
+                const px = val >= 0 ? val : (this.bgColor & colorMask);
+                dstPage[dstRow + x] = px;
+                this.syncBitmapPixelToVram(dstPageIdx, x, dstLocalY, px);
+              }
             }
           }
         }
         if (copiedOverlays.length > 0) {
           this.restoreCopiedGraphicTextOverlays(copiedOverlays, copyDstPage, 0, copyDeltaY, false);
         }
-        const endSy = (sy + ny * stepY) & 0x3ff;
-        const endDy = (dy + ny * stepY) & 0x3ff;
+        const endSy = (sy + effNy * stepY) & 0x3ff;
+        const endDy = (dy + effNy * stepY) & 0x3ff;
+        const remNy = (ny - effNy) & 0x3ff;
         r[34] = endSy & 0xff;
         r[35] = (endSy >> 8) & 0x03;
         r[38] = endDy & 0xff;
         r[39] = (endDy >> 8) & 0x03;
-        r[42] = 0;
-        r[43] = 0;
+        r[42] = remNy & 0xff;
+        r[43] = (remNy >> 8) & 0x03;
         break;
       }
       case 0x0a: {
@@ -3992,7 +4103,7 @@ export class MsxDisplay {
         const ppb = this.screenMode === 5 || this.screenMode === 7 ? 2 : this.screenMode === 6 ? 4 : 1;
         const alignMask = ~(ppb - 1);
         const alignedDx = dx & alignMask;
-        const nx = (rawNx === 0 ? w : (rawNx & alignMask)) || w;
+        const nx = rawNx === 0 ? w : Math.max(ppb, rawNx & alignMask);
         const ny = rawNy === 0 ? 1024 : rawNy;
         this.vdpCmdTransfer = {
           kind: 'HMMC',

@@ -549,6 +549,18 @@ export class BasicInterpreter {
   private kanji2Addr = 0;
   // MSX2 Clock-IC (RP5C01) 4-bit registers (4 blocks x 16 regs) for Sub-ROM REDCLK/WRTCLK
   private rtcRegs = new Uint8Array(64);
+  // Compact diagnostic history for MSX2 128KB VRAM Page 2/3 debugging
+  private vramDiagR14Mask = 0;
+  private vramDiagAcpageMask = 0;
+  private vramDiagCmdMask = 0;
+  private vramDiagBiosMask = 0;
+  private vramDiagSubRomMask = 0;
+  private vramDiagNstwrtApMask = 0;
+  private vramDiagNstwrtAMask = 0;
+  private vramDiagCmdDstPageMask = 0;
+  private vramDiagClsCount = 0;
+  private vramDiagLastClsPc = 0;
+  private vramDiagNstwrtPairs = 0;
   private timeTicks = 0;
   private hostFrameTicks = 0;
   private rngState = 0x12345678;
@@ -4790,6 +4802,17 @@ export class BasicInterpreter {
     this.ram[0xfb20] = 0x01; // HOKVLD: bit 0 = 1 (Extended BIOS / Kanji driver hook valid)
     this.kanji1Addr = 0;
     this.kanji2Addr = 0;
+    this.vramDiagR14Mask = 0;
+    this.vramDiagAcpageMask = 0;
+    this.vramDiagCmdMask = 0;
+    this.vramDiagBiosMask = 0;
+    this.vramDiagSubRomMask = 0;
+    this.vramDiagNstwrtApMask = 0;
+    this.vramDiagNstwrtAMask = 0;
+    this.vramDiagCmdDstPageMask = 0;
+    this.vramDiagClsCount = 0;
+    this.vramDiagLastClsPc = 0;
+    this.vramDiagNstwrtPairs = 0;
     this.opllControlReg = 0x01; // Enable MSX-MUSIC / FM-PAC I/O (&H7C/&H7D)
     // Initialize OLDKEY (&HFBDA..&HFBE4) and NEWKEY (&HFBE5..&HFBEF) to 0xFF (all keys released)
     this.ram.fill(0xff, 0xfbda, 0xfbf0);
@@ -6085,7 +6108,12 @@ export class BasicInterpreter {
     if (this.display.screenMode >= 7) {
       return (acpage & 0x01) << 16;
     }
-    return ((acpage >> 1) & 0x01) << 16;
+    if (this.display.screenMode >= 5) {
+      // MSX2 SCREEN 5/6: 4 pages of 32KB (0x08000) each; ORing (acpage << 15) with HL
+      // supports both page-relative HL (0000h..7FFFh with ACPAGE 0..3) and 64KB-window HL (8000h..FFFFh with ACPAGE 0/2).
+      return (acpage & 0x03) << 15;
+    }
+    return 0;
   }
 
   private resolveBasicVramAddr(addr: number): number {
@@ -6094,13 +6122,13 @@ export class BasicInterpreter {
       return n & 0x1ffff;
     }
     const page = this.display.activePage & 0x03;
-    const a16 =
+    const base =
       this.display.screenMode >= 7
         ? (page & 0x01) << 16
         : this.display.screenMode >= 5
-          ? ((page >> 1) & 0x01) << 16
+          ? (page & 0x03) << 15
           : 0;
-    return (a16 | (n & 0xffff)) & 0x1ffff;
+    return (base | (n & 0xffff)) & 0x1ffff;
   }
 
   private describeInstalledRomHooks(): string {
@@ -7290,6 +7318,11 @@ export class BasicInterpreter {
       this.timeTicks = (this.timeTicks & 0xff00) | v;
     } else if (a === 0xfc9f) {
       this.timeTicks = (this.timeTicks & 0x00ff) | (v << 8);
+    } else if (a === 0xfaf6) {
+      this.vramDiagAcpageMask |= 1 << (v & 0x07);
+      if (this.display.screenMode >= 5) {
+        this.display.setPage(undefined, v & 0x03, true);
+      }
     } else if (a === 0xf3f8 || a === 0xf3f9 || a === 0xf3fa || a === 0xf3fb) {
       // Mirror Z80 KILBUF idioms (e.g. LD HL,(#F3F8) / LD (#F3FA),HL) into inkeyQueue
       const putPtr = this.ram[0xf3f8] | (this.ram[0xf3f9] << 8);
@@ -7402,13 +7435,18 @@ export class BasicInterpreter {
         }
         this.audio.setOpllRegister(this.opllRegLatch, v);
         break;
-      case 0x98:
+      case 0x98: {
+        const curAddr = this.display.getVdpAddr();
         if (this.vramPortWriteCount === 0) {
-          this.vramPortWriteStart = this.display.getVdpAddr();
+          this.vramPortWriteStart = curAddr;
+        }
+        if (v === 0 && curAddr >= 0x10000 && curAddr < 0x18000) {
+          this.display.setVramPage2ZeroContext(`P98_0(PC=${hex16(this.z80.pc)},AP=${this.ram[0xfaf6]})`);
         }
         this.vramPortWriteCount++;
         this.display.writeVdpData(v);
         break;
+      }
       case 0x99: {
         this.syncZ80RasterScanline();
         const deferRender = this.activeZ80Task !== null || this.z80RasterSliceActive;
@@ -7416,6 +7454,11 @@ export class BasicInterpreter {
         if (res) {
           if (res.kind === 'reg') {
             this.flushVramWriteSummary();
+            if (res.reg === 14) {
+              this.vramDiagR14Mask |= 1 << (res.val & 0x07);
+            } else if (res.reg === 46) {
+              this.vramDiagCmdMask |= 1 << ((res.val >> 4) & 0x0f);
+            }
             this.debugLog.info('VDP', `VDP R#${res.reg} = ${hex8(res.val)} (ポート&H99)`, {
               pc: this.z80.pc,
               dedupeKey: `vdp-reg|${res.reg}|${res.val}`,
@@ -7443,11 +7486,27 @@ export class BasicInterpreter {
       }
       case 0x9b: {
         this.syncZ80RasterScanline();
+        const indirectReg = this.display.getVdp(17) & 0x3f;
+        if (indirectReg === 14) {
+          this.flushVramWriteSummary();
+          this.vramDiagR14Mask |= 1 << (v & 0x07);
+        } else if (indirectReg === 46) {
+          const dx = this.display.getVdp(36) | ((this.display.getVdp(37) & 0x01) << 8);
+          const dy = this.display.getVdp(38) | ((this.display.getVdp(39) & 0x03) << 8);
+          const nx = this.display.getVdp(40) | ((this.display.getVdp(41) & 0x01) << 8);
+          const ny = this.display.getVdp(42) | ((this.display.getVdp(43) & 0x03) << 8);
+          const clr = this.display.getVdp(44);
+          const arg = this.display.getVdp(45);
+          this.display.setVramPage2ZeroContext(
+            `CMD(${hex8(v)},PC=${hex16(this.z80.pc)},D=${dx},${dy},N=${nx}x${ny},C=${hex8(clr)},A=${hex8(arg)})`
+          );
+        }
         const cmdInfo = this.display.writeVdpIndirect(
           v,
           this.activeZ80Task !== null || this.z80RasterSliceActive
         );
         if (cmdInfo && cmdInfo.cmd !== 0) {
+          this.vramDiagCmdMask |= 1 << (cmdInfo.cmd & 0x0f);
           const cmdNames: Record<number, string> = {
             4: 'POINT',
             5: 'PSET',
@@ -7465,6 +7524,7 @@ export class BasicInterpreter {
           const name = cmdNames[cmdInfo.cmd] ?? `CMD${cmdInfo.cmd}`;
           const sp = cmdInfo.sy >> 8;
           const dp = cmdInfo.dy >> 8;
+          this.vramDiagCmdDstPageMask |= 1 << (dp & 0x03);
           this.debugLog.info(
             'VDP',
             `VDP ${name} (LO=${cmdInfo.lo} P${sp}->P${dp} S=${cmdInfo.sx},${cmdInfo.sy} D=${cmdInfo.dx},${cmdInfo.dy} N=${cmdInfo.nx}x${cmdInfo.ny} ARG=${hex8(cmdInfo.arg)})`,
@@ -7477,12 +7537,13 @@ export class BasicInterpreter {
             const [p0Nz, p1Nz, p2Nz, p3Nz] = this.display.getVramPageNonZeroCounts();
             if ((sp === 2 && p2Nz === 0) || (sp === 3 && p3Nz === 0)) {
               const banks = this.megaRom ? this.megaRom.getBanks().join(',') : 'none';
+              const p2Diag = this.display.getVramPage2Diagnostics();
               this.debugLog.warn(
                 'VDP',
                 `VDP ${name} 転送元 Page ${sp} が空です (VRAM非0バイト: P0=${p0Nz} P1=${p1Nz} P2=${p2Nz} P3=${p3Nz})`,
                 {
                   pc: this.z80.pc,
-                  detail: `SCR=${this.display.screenMode} R14=${hex8(this.display.getVdp(14))} ACPAGE=${this.ram[0xfaf6]} &HA8=${hex8(this.primarySlotReg)} BANKS=[${banks}]`,
+                  detail: `SCR=${this.display.screenMode} R14=${hex8(this.display.getVdp(14))} ACPAGE=${this.ram[0xfaf6]} &HA8=${hex8(this.primarySlotReg)} BANKS=[${banks}] HIST(R14=${hex8(this.vramDiagR14Mask)} AP=${hex8(this.vramDiagAcpageMask)} CMD=${hex16(this.vramDiagCmdMask)} DP=${hex8(this.vramDiagCmdDstPageMask)} BIOS=${hex8(this.vramDiagBiosMask)} SUB=${hex8(this.vramDiagSubRomMask)} NST_AP=${hex8(this.vramDiagNstwrtApMask)} NST_A=${hex8(this.vramDiagNstwrtAMask)} NST_P=${hex8(this.vramDiagNstwrtPairs)} CLS=${this.vramDiagClsCount}@${hex16(this.vramDiagLastClsPc)} P2W=${p2Diag.nonZeroWrites} P2Z=${p2Diag.zeroOverwrites} P2SRC=${p2Diag.lastZeroSource})`,
                   dedupeKey: `vdp-empty-src-page|${sp}`,
                 }
               );
@@ -9397,7 +9458,11 @@ export class BasicInterpreter {
       const isSubRom = primary === 1 || (slot !== 0 && slot === this.ram[0xfaf8]);
       try {
         if (isSubRom && target === 0x00b5) {
-          // MSX2 Sub-ROM CLS (clear active graphics/text screen)
+          // MSX2 Sub-ROM CLS (clear active graphics/text screen using ACPAGE)
+          this.vramDiagSubRomMask |= 0x02;
+          if (this.display.screenMode >= 5) {
+            this.display.setPage(undefined, this.ram[0xfaf6] & 0x03, true);
+          }
           this.display.cls();
           cpu.iff1 = true;
           cpu.iff2 = true;
@@ -9407,10 +9472,12 @@ export class BasicInterpreter {
           handled = this.handleBiosCall(0x0062, cpu);
         } else if (isSubRom && target === 0x00cd) {
           // MSX2 Sub-ROM CHGMDP (A = screen mode + initialize palette)
+          this.vramDiagSubRomMask |= 0x20;
           this.display.resetPalette();
           handled = this.handleBiosCall(0x005f, cpu);
         } else if (isSubRom && target === 0x00d1) {
           // MSX2 Sub-ROM CHGMOD (A = screen mode)
+          this.vramDiagSubRomMask |= 0x20;
           handled = this.handleBiosCall(0x005f, cpu);
         } else if (isSubRom && target === 0x00d5) {
           // MSX2 Sub-ROM INITXT (SCREEN 0)
@@ -9436,6 +9503,24 @@ export class BasicInterpreter {
         } else if (isSubRom && target === 0x00f1) {
           // MSX2 Sub-ROM SETMLT (SCREEN 3 without clearing VRAM)
           handled = this.handleBiosCall(0x0081, cpu);
+        } else if (isSubRom && target === 0x00f5) {
+          // MSX2 Sub-ROM CLRSPR
+          handled = this.handleBiosCall(0x0069, cpu);
+        } else if (isSubRom && target === 0x00f9) {
+          // MSX2 Sub-ROM CALPAT
+          handled = this.handleBiosCall(0x0084, cpu);
+        } else if (isSubRom && target === 0x00fd) {
+          // MSX2 Sub-ROM CALATR
+          handled = this.handleBiosCall(0x0087, cpu);
+        } else if (isSubRom && target === 0x0101) {
+          // MSX2 Sub-ROM GSPSIZ
+          handled = this.handleBiosCall(0x008a, cpu);
+        } else if (isSubRom && target === 0x0109) {
+          // MSX2 Sub-ROM NWRVRM (128KB VRAM write using ACPAGE)
+          handled = this.handleBiosCall(0x0177, cpu);
+        } else if (isSubRom && target === 0x010d) {
+          // MSX2 Sub-ROM NRDVRM (128KB VRAM read using ACPAGE)
+          handled = this.handleBiosCall(0x0174, cpu);
         } else if (isSubRom && target === 0x010b) {
           // MSX2 Sub-ROM KNJPRT: draw 16x16 Kanji (BC = JIS code, A = mode 0..2) at (GRPACX, GRPACY)
           const gx = this.ram[0xfcb7] | (this.ram[0xfcb8] << 8);
@@ -9465,8 +9550,19 @@ export class BasicInterpreter {
           cpu.iff1 = true;
           cpu.iff2 = true;
           handled = true;
-        } else if (isSubRom && (target === 0x0115 || target === 0x013d)) {
+        } else if (isSubRom && target === 0x0115) {
+          // MSX2 Sub-ROM CLSSUB: clear active screen using ACPAGE (&HFAF6)
+          this.vramDiagSubRomMask |= 0x02;
+          if (this.display.screenMode >= 5) {
+            this.display.setPage(undefined, this.ram[0xfaf6] & 0x03, true);
+          }
+          this.display.cls();
+          cpu.iff1 = true;
+          cpu.iff2 = true;
+          handled = true;
+        } else if (isSubRom && target === 0x013d) {
           // MSX2 Sub-ROM SETPAG (&H013D): switch display/active page from DPPAGE(&HFAF5)/ACPAGE(&HFAF6)
+          this.vramDiagSubRomMask |= 0x01;
           const dp = this.ram[0xfaf5];
           const ap = this.ram[0xfaf6];
           const deferRender = this.activeZ80Task !== null || this.z80RasterSliceActive;
@@ -9515,6 +9611,7 @@ export class BasicInterpreter {
         } else if (isSubRom && target === 0x0191) {
           // MSX2 Sub-ROM BLTVV: Block transfer VRAM to VRAM using 15-byte parameter block pointed to by HL (typically &HF562..&HF570)
           // Layout (15 bytes): SX(2), SY(2), DX(2), DY(2), NX(2), NY(2), CDUMMY(1), ARG(1), L_OP(1)
+          this.vramDiagSubRomMask |= 0x04;
           const paramBase = (cpu.hl & 0xffff) || 0xf562;
           const params = new Uint8Array(14);
           for (let i = 0; i < 14; i++) {
@@ -9533,6 +9630,7 @@ export class BasicInterpreter {
         } else if (isSubRom && target === 0x0195) {
           // MSX2 Sub-ROM BLTVM: Block transfer VRAM to Memory (HL -> 15-byte parameter block)
           // SX(2), SY(2), DX(2)=RAM dst, DY(2), NX(2), NY(2), CDUMMY(1), ARG(1), L_OP(1)
+          this.vramDiagSubRomMask |= 0x08;
           const paramBase = (cpu.hl & 0xffff) || 0xf562;
           const sx = cpu.read8(paramBase) | ((cpu.read8((paramBase + 1) & 0xffff) & 0x01) << 8);
           const sy = cpu.read8((paramBase + 2) & 0xffff) | ((cpu.read8((paramBase + 3) & 0xffff) & 0x03) << 8);
@@ -9556,6 +9654,7 @@ export class BasicInterpreter {
         } else if (isSubRom && target === 0x0199) {
           // MSX2 Sub-ROM BLTMV: Block transfer Memory to VRAM (HL -> 15-byte parameter block)
           // SX(2)=RAM src ([nx(2), ny(2), packed pixels...]), SY(2), DX(2), DY(2), NX(2), NY(2), CDUMMY(1), ARG(1), L_OP(1)
+          this.vramDiagSubRomMask |= 0x10;
           const paramBase = (cpu.hl & 0xffff) || 0xf562;
           const srcRam = cpu.read8(paramBase) | (cpu.read8((paramBase + 1) & 0xffff) << 8);
           const dx = cpu.read8((paramBase + 4) & 0xffff) | ((cpu.read8((paramBase + 5) & 0xffff) & 0x01) << 8);
@@ -9583,6 +9682,7 @@ export class BasicInterpreter {
           handled = true;
         } else if (isSubRom && target === 0x01b5) {
           // MSX2 Sub-ROM CHGMDP (A = screen mode + initialize palette)
+          this.vramDiagSubRomMask |= 0x20;
           this.display.resetPalette();
           handled = this.handleBiosCall(0x005f, cpu);
         } else if (isSubRom && target === 0x01f5) {
@@ -9880,6 +9980,11 @@ export class BasicInterpreter {
         this.display.resetVdpLatch();
         this.display.setVdp(vdpReg, cpu.b);
         this.syncSingleVdpRegToRam(vdpReg);
+        if (vdpReg === 14) {
+          this.vramDiagR14Mask |= 1 << (cpu.b & 0x07);
+        } else if (vdpReg === 46) {
+          this.vramDiagCmdMask |= 1 << ((cpu.b >> 4) & 0x0f);
+        }
         cpu.iff1 = true;
         cpu.iff2 = true;
         this.debugLog.info('VDP', `WRTVDP R#${vdpReg} = ${hex8(cpu.b)}`, {
@@ -9900,6 +10005,7 @@ export class BasicInterpreter {
       }
       case 0x004d: // WRTVRM: HL = 16-bit VRAM addr, A = data
       case 0x07cd: { // MSX Main ROM internal entry for WRTVRM (&H004D -> JP &H07CD)
+        this.vramDiagBiosMask |= 0x01;
         const addr = cpu.hl & 0xffff;
         if (this.biosWrtvrmCount === 0) {
           this.biosWrtvrmStart = addr;
@@ -9922,6 +10028,7 @@ export class BasicInterpreter {
       }
       case 0x0053: { // SETWRT: HL = 16-bit VRAM addr (sets R#14 = H >> 6)
         this.flushVramWriteSummary();
+        this.vramDiagBiosMask |= 0x01;
         const addr = cpu.hl & 0xffff;
         this.display.setVdpWriteAddr(addr, true);
         cpu.iff1 = true;
@@ -9931,6 +10038,7 @@ export class BasicInterpreter {
       case 0x0056: // FILVRM: HL = 16-bit VRAM start (or ACPAGE+HL in SCREEN >= 5), BC = len, A = value
       case 0x016b: { // BIGFIL: HL = VRAM start (with ACPAGE A16 bank bit), BC = len, A = value
         this.flushVramWriteSummary();
+        this.vramDiagBiosMask |= 0x02;
         const isBigFil = a16 === 0x016b;
         const fillAddr =
           isBigFil || this.display.screenMode >= 5
@@ -9955,6 +10063,7 @@ export class BasicInterpreter {
       }
       case 0x016e: { // NSETRD: HL = A0..A15, ACPAGE(&HFAF6) A16 bank bit
         this.flushVramWriteSummary();
+        this.vramDiagBiosMask |= 0x04;
         const addr = this.getActiveVramBankBit() | (cpu.hl & 0xffff);
         this.display.setVdpReadAddr(addr, true);
         if (addr >= 0x10000) {
@@ -9970,6 +10079,11 @@ export class BasicInterpreter {
       }
       case 0x0171: { // NSTWRT: HL = A0..A15, ACPAGE(&HFAF6) A16 bank bit
         this.flushVramWriteSummary();
+        this.vramDiagBiosMask |= 0x08;
+        this.vramDiagNstwrtApMask |= 1 << (this.ram[0xfaf6] & 0x07);
+        this.vramDiagNstwrtAMask |= 1 << (cpu.a & 0x03);
+        const nstPairBit = ((this.ram[0xfaf6] & 0x03) << 1) | ((cpu.hl >> 15) & 0x01);
+        this.vramDiagNstwrtPairs |= 1 << nstPairBit;
         const addr = this.getActiveVramBankBit() | (cpu.hl & 0xffff);
         this.display.setVdpWriteAddr(addr, true);
         if (addr >= 0x10000) {
@@ -9984,6 +10098,7 @@ export class BasicInterpreter {
         return true;
       }
       case 0x0174: { // NRDVRM: HL = A0..A15, ACPAGE(&HFAF6) A16 bank bit -> A = data (updates R#14 & vdpAddr)
+        this.vramDiagBiosMask |= 0x10;
         const addr = this.getActiveVramBankBit() | (cpu.hl & 0xffff);
         this.display.setVdpReadAddr(addr, true);
         cpu.a = this.display.readVdpData();
@@ -9993,6 +10108,7 @@ export class BasicInterpreter {
         return true;
       }
       case 0x0177: { // NWRVRM: HL = A0..A15, ACPAGE(&HFAF6) A16 bank bit, A = data (updates R#14 & vdpAddr)
+        this.vramDiagBiosMask |= 0x20;
         const addr = this.getActiveVramBankBit() | (cpu.hl & 0xffff);
         if (this.biosWrtvrmCount === 0) {
           this.biosWrtvrmStart = addr;
@@ -10007,6 +10123,7 @@ export class BasicInterpreter {
       }
       case 0x0059: { // LDIRMV: HL = VRAM src (with ACPAGE A16 in SCREEN >= 5), DE = RAM dst, BC = len
         this.flushVramWriteSummary();
+        this.vramDiagBiosMask |= 0x40;
         const len = (cpu.bc & 0xffff) || 0x10000;
         const srcVram =
           this.display.screenMode >= 5
@@ -10043,6 +10160,7 @@ export class BasicInterpreter {
       }
       case 0x005c: { // LDIRVM: HL = RAM src, DE = VRAM dst (with ACPAGE A16 in SCREEN >= 5), BC = len
         this.flushVramWriteSummary();
+        this.vramDiagBiosMask |= 0x80;
         const len = (cpu.bc & 0xffff) || 0x10000;
         const srcRam = cpu.hl & 0xffff;
         const dstVram =
@@ -10081,6 +10199,8 @@ export class BasicInterpreter {
         this.display.setColor(this.ram[0xf3e9], this.ram[0xf3ea], this.ram[0xf3eb]);
         this.display.setScreen(cpu.a, this.ram[0xf3e0] & 0x03);
         this.ram[0xfcaf] = this.display.screenMode & 0xff;
+        this.ram[0xfaf5] = 0x00; // DPPAGE
+        this.ram[0xfaf6] = 0x00; // ACPAGE
         this.syncVdpRegsToRam();
         this.debugLog.info('BIOS', `CHGMOD SCREEN ${cpu.a}`, {
           pc: a16,
@@ -10235,7 +10355,21 @@ export class BasicInterpreter {
       case 0x00c0: // BEEP
         this.audio.playBeep();
         return true;
-      case 0x00c3: // CLS
+      case 0x00c3: // CLS: real MSX BIOS starts with RET NZ (clears only when Z flag is set)
+        if ((cpu.f & FLAG_Z) === 0) {
+          return true;
+        }
+        this.vramDiagClsCount++;
+        this.vramDiagLastClsPc = cpu.read16(cpu.sp);
+        if (this.display.screenMode >= 5) {
+          const ap = this.ram[0xfaf6] & 0x03;
+          this.display.setPage(undefined, ap, true);
+          this.debugLog.info('BIOS', `CLS (SCREEN ${this.display.screenMode}, ACPAGE=${ap})`, {
+            pc: this.vramDiagLastClsPc,
+            step: cpu.stepCount,
+            dedupeKey: `bios-cls|${this.display.screenMode}|${ap}`,
+          });
+        }
         this.display.cls();
         return true;
       case 0x00c6: // POSIT: H = X (1-based), L = Y (1-based)
@@ -10335,6 +10469,13 @@ export class BasicInterpreter {
       }
       case 0x015f: // EXTROM: call Sub-ROM routine at IX (preserves stack)
         return this.dispatchInterSlotCall(cpu.ix & 0xffff, this.ram[0xfaf8] || 0x01, cpu, 'CALSLT');
+      case 0x0165: // CHKNEW: Carry=1 if current screen mode is MSX2 bitmap mode (SCREEN 5..12), else Carry=0
+        if (this.display.screenMode >= 5) {
+          cpu.f |= FLAG_C;
+        } else {
+          cpu.f &= ~FLAG_C;
+        }
+        return true;
       case 0x0180: // CHGCPU: MSX turboR CPU mode (0=Z80, 1=R800 ROM, 2=R800 DRAM)
         this.cpuMode = Math.min(2, cpu.a & 0x03);
         return true;
