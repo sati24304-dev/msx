@@ -3,9 +3,9 @@ const memoryStore = new Map<string, string>();
 export async function loadSavedValue(key: string): Promise<string | null> {
   try {
     const pfStorage = window.pillowfort?.storage;
-    if (pfStorage && typeof pfStorage.getItem === 'function') {
+    if (pfStorage && typeof pfStorage.get === 'function') {
       const result = await Promise.race([
-        Promise.resolve(pfStorage.getItem(key)),
+        pfStorage.get<string | null>(key, null),
         new Promise<null>((resolve) => setTimeout(() => resolve(null), 400)),
       ]);
       if (typeof result === 'string') return result;
@@ -30,8 +30,10 @@ export function saveValue(key: string, value: string): void {
 
   try {
     const pfStorage = window.pillowfort?.storage;
-    if (pfStorage && typeof pfStorage.setItem === 'function') {
-      void Promise.resolve(pfStorage.setItem(key, value));
+    if (pfStorage && typeof pfStorage.set === 'function') {
+      void pfStorage.set(key, value).catch(() => {
+        // Ignore storage errors
+      });
       return;
     }
   } catch {

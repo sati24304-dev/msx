@@ -338,23 +338,129 @@ function decodeLiteralBytes(rawBytes: number[], useShiftJis: boolean): string {
 
 /**
  * Returns true if the buffer starts with the MSX-BASIC tokenized binary header (0xFF)
- * and has a plausible tokenized line header.
+ * and has a plausible tokenized line chain (rejecting non-BASIC binaries such as JPEG
+ * files that also begin with 0xFF).
  */
 export function isTokenizedBasic(bytes: Uint8Array): boolean {
   if (bytes.byteLength < 6 || bytes[0] !== 0xff) return false;
-  const nextPtr = bytes[1] | (bytes[2] << 8);
-  if (nextPtr === 0) return false;
-  const lineNum = bytes[3] | (bytes[4] << 8);
-  if (lineNum > 65529) return false;
+  // Reject JPEG SOI + marker (FF D8 FF) immediately
+  if (bytes[1] === 0xd8 && bytes[2] === 0xff) return false;
 
-  // Verify a 0x00 line terminator exists within a reasonable MSX line length
-  const scanLimit = Math.min(bytes.byteLength, 1024);
-  for (let i = 5; i < scanLimit; i++) {
-    if (bytes[i] === 0x00) {
-      return true;
+  let pos = 1;
+  let lineCount = 0;
+  let prevLineNum = -1;
+  let hitProgramEnd = false;
+
+  while (pos + 2 <= bytes.byteLength) {
+    const nextPtr = bytes[pos] | (bytes[pos + 1] << 8);
+    pos += 2;
+    if (nextPtr === 0x0000) {
+      hitProgramEnd = true;
+      break;
+    }
+    if (pos + 2 > bytes.byteLength) {
+      return false;
+    }
+    const lineNum = bytes[pos] | (bytes[pos + 1] << 8);
+    pos += 2;
+    if (lineNum > 65529) {
+      return false;
+    }
+    if (lineCount > 0 && lineNum <= prevLineNum) {
+      return false;
+    }
+
+    // Scan the tokenized line body up to its true 0x00 terminator (max ~512 bytes)
+    const bodyStart = pos;
+    const scanLimit = Math.min(bytes.byteLength, bodyStart + 512);
+    let inString = false;
+    let inRem = false;
+    let inData = false;
+    let foundTerminator = false;
+
+    while (pos < scanLimit) {
+      const b = bytes[pos++];
+      if (b === 0x00) {
+        foundTerminator = true;
+        break;
+      }
+      if (inRem) continue;
+      if (inString) {
+        if (b === 0x22) inString = false;
+        continue;
+      }
+      if (inData) {
+        if (b === 0x3a) inData = false;
+        else if (b === 0x22) inString = true;
+        continue;
+      }
+      if (b === 0x22) {
+        inString = true;
+        continue;
+      }
+      if (b === 0x3a && pos + 1 < scanLimit && bytes[pos] === 0x8f && bytes[pos + 1] === 0xe6) {
+        pos += 2;
+        inRem = true;
+        continue;
+      }
+      if (b === 0x8f || b === 0xe6) {
+        if (b === 0x8f && pos < scanLimit && bytes[pos] === 0xe6) pos += 1;
+        inRem = true;
+        continue;
+      }
+      if (b === 0x84) {
+        inData = true;
+        continue;
+      }
+      if (b === 0x0b || b === 0x0c || b === 0x0d || b === 0x0e || b === 0x1c) {
+        pos += 2;
+        continue;
+      }
+      if (b === 0x0f || b === 0xff) {
+        pos += 1;
+        continue;
+      }
+      if (b === 0x1d) {
+        pos += 4;
+        continue;
+      }
+      if (b === 0x1f) {
+        pos += 8;
+        continue;
+      }
+    }
+
+    if (!foundTerminator) {
+      // Allow a truncated final line only if we already parsed valid preceding lines and hit EOF
+      if (lineCount > 0 && pos >= bytes.byteLength) {
+        break;
+      }
+      return false;
+    }
+
+    lineCount++;
+    prevLineNum = lineNum;
+  }
+
+  if (lineCount === 0) return false;
+
+  // If the tokenized program ended early with 0x0000 inside a large non-padding binary
+  // (e.g. an 800KB image that randomly had 0x00 0x00 near the start), reject it.
+  if (hitProgramEnd && bytes.byteLength - pos > 4096) {
+    let nonPadding = 0;
+    const checkEnd = Math.min(bytes.byteLength, pos + 256);
+    for (let i = pos; i < checkEnd; i++) {
+      const b = bytes[i];
+      if (b !== 0x00 && b !== 0x1a && b !== 0xff) {
+        nonPadding++;
+      }
+    }
+    if (nonPadding > 16) {
+      return false;
     }
   }
-  return false;
+
+  return true;
 }
 
 /**

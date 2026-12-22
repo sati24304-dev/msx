@@ -137,6 +137,17 @@ export function decodeBasicBuffer(data: ArrayBuffer | Uint8Array): string {
   return decodeTextBuffer(bytes);
 }
 
+/**
+ * File extensions for images, documents, media, web files, archives, and disk/tape
+ * containers that are never standalone MSX BASIC or machine-code executables.
+ */
+export const NON_EXECUTABLE_ASSET_EXT_RE =
+  /\.(JPG|JPEG|PNG|GIF|BMP|WEBP|SVG|ICO|TIF|TIFF|PDF|HTML?|CSS|JS|TS|JSON|XML|YML|YAML|CSV|MP3|OGG|WAV|FLAC|M4A|AAC|MP4|WEBM|AVI|MOV|MKV|ZIP|LZH|LHA|RAR|7Z|TAR|GZ|DSK|CAS|STA|INI|CFG|LOG|RTF|ODT|DOCX|XLS|XLSX|PPT|PPTX)$/i;
+
+export function isNonExecutableAssetFilename(rawName: string): boolean {
+  return NON_EXECUTABLE_ASSET_EXT_RE.test(normalizeBinFilename(rawName));
+}
+
 export function classifyVirtualFileKind(
   normalizedName: string,
   hasMsxHeader: boolean,
@@ -144,6 +155,7 @@ export function classifyVirtualFileKind(
 ): VirtualFileKind {
   if (/\.(BAS|LDR)$/i.test(normalizedName)) return 'bas';
   if (/\.(TXT|DOC|MD|NFO|ME)$/i.test(normalizedName)) return 'text';
+  if (NON_EXECUTABLE_ASSET_EXT_RE.test(normalizedName)) return 'data';
   if (
     hasMsxHeader ||
     /\.(BIN|ROM|MX1|MX2|SC[0-8A-C]|SR[5-8A-C]|GE[5-8A-C]|GRP|PIC|SPR|CHR|MUS|BGM|MGS|OVL|COM|TSR|OBJ|ML)$/i.test(
@@ -189,8 +201,9 @@ export function parseBinFile(
   const name = normalizeBinFilename(rawName) || 'PROGRAM.BIN';
   const bytes = new Uint8Array(data);
   const isTextExt = /\.(BAS|LDR|TXT|DOC|MD|NFO|ME)$/i.test(name);
+  const isNonExecAsset = NON_EXECUTABLE_ASSET_EXT_RE.test(name);
 
-  if (!isTextExt && bytes.length >= 7 && bytes[0] === 0xfe) {
+  if (!isTextExt && !isNonExecAsset && bytes.length >= 7 && bytes[0] === 0xfe) {
     const startAddr = bytes[1] | (bytes[2] << 8);
     const endAddr = bytes[3] | (bytes[4] << 8);
     const execAddr = bytes[5] | (bytes[6] << 8);
@@ -503,7 +516,8 @@ const MAIN_BIN_PRIORITY: string[] = [
   'MENU.BIN',
 ];
 
-const NON_CODE_DOC_RE = /^(README|READ_ME|MANUAL|LICENSE|LICENCE|HISTORY|CHANGELOG|DOC|DOCS|INFO|HOWTO)(\.|$)/i;
+const NON_CODE_DOC_RE =
+  /^(README|READ_ME|MANUAL|INSTRUCTIONS?|GUIDE|HELP|NOTES?|CREDITS?|ABOUT|FAQ|LICENSE|LICENCE|HISTORY|CHANGELOG|DOC|DOCS|INFO|HOWTO)(\.|$)/i;
 
 /**
  * Selects the most likely main MSX BASIC entry file from a batch of loaded/extracted files.
@@ -515,13 +529,15 @@ const NON_CODE_DOC_RE = /^(README|READ_ME|MANUAL|LICENSE|LICENCE|HISTORY|CHANGEL
  *  5. Root .BAS loader containing BLOAD "..." that is not itself chained by another .BAS
  *  6. Any .BAS loader containing RUN/LOAD/CHAIN/MERGE/BLOAD "..."
  *  7. Largest non-empty .BAS file
- *  8. Any .TXT file that looks like numbered MSX BASIC code (excluding README/MANUAL)
+ *  8. Any .TXT file that looks like numbered MSX BASIC code (excluding README/MANUAL/INSTRUCTIONS)
  */
 export function selectMainBasicFile(
   files: VirtualBinFile[],
   archiveBaseName?: string
 ): VirtualBinFile | null {
-  const allBasFiles = files.filter((f) => f.fileKind === 'bas');
+  const allBasFiles = files.filter(
+    (f) => f.fileKind === 'bas' && !NON_EXECUTABLE_ASSET_EXT_RE.test(f.name)
+  );
 
   if (allBasFiles.length > 0) {
     const decodedMap = new Map<VirtualBinFile, string>();
@@ -593,7 +609,7 @@ export function selectMainBasicFile(
 
   // Fallback: check .txt files that look like numbered MSX BASIC programs
   const txtCandidates = files.filter(
-    (f) => f.fileKind === 'text' && !NON_CODE_DOC_RE.test(f.name)
+    (f) => f.fileKind === 'text' && /\.TXT$/i.test(f.name) && !NON_CODE_DOC_RE.test(f.name)
   );
   for (const f of txtCandidates) {
     const txt = decodeTextBuffer(f.bytes);
@@ -670,7 +686,9 @@ export function selectMainBinFile(
   files: VirtualBinFile[],
   archiveBaseName?: string
 ): VirtualBinFile | null {
-  const bins = files.filter((f) => f.fileKind === 'bin');
+  const bins = files.filter(
+    (f) => f.fileKind === 'bin' && !NON_EXECUTABLE_ASSET_EXT_RE.test(f.name)
+  );
   if (bins.length === 0) return null;
 
   for (const priorityName of MAIN_BIN_PRIORITY) {

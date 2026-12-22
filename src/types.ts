@@ -69,6 +69,7 @@ export interface AppGameState {
   lastError: string | null;
   lastFixes: AutoFixEntry[];
   fullscreen?: boolean;
+  msx1SpeedMode?: boolean;
   crispDisplayEnabled?: boolean;
   crispScale?: number;
   displayOutputMode?: DisplayOutputMode;
@@ -131,6 +132,8 @@ export interface GameHandle {
   setGamepad?(port: 1 | 2, dir: number, trigA: boolean, trigB?: boolean): void;
   pressKey?(key: string): void;
   toggleFullscreen?(enable?: boolean): void;
+  toggleMsx1Speed?(enable?: boolean): boolean;
+  setMsx1SpeedMode?(enable: boolean): void;
   toggleCrispDisplay?(enable?: boolean): void;
   setDisplayOutputMode?(mode: DisplayOutputMode): void;
   applyAutoFixes?(): void;
@@ -166,14 +169,5 @@ export interface GameHandle {
 declare global {
   interface Window {
     game?: GameHandle;
-    pillowfort?: {
-      storage?: {
-        getItem?(key: string): Promise<string | null> | string | null;
-        setItem?(key: string, value: string): Promise<void> | void;
-      };
-      gamepad?: {
-        setControls?(config: unknown): void;
-      };
-    };
   }
 }

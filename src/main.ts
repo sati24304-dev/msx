@@ -54,6 +54,7 @@ import {
   decodeTextBuffer,
   formatHex16,
   detectMsxScreenModeFromFilename,
+  isNonExecutableAssetFilename,
   selectMainBasicFile,
   selectMainBinFile,
   type VirtualBinFile,
@@ -80,6 +81,7 @@ import { DebugLogger, hex16 } from './debugLog';
 const STORAGE_CODE_KEY = 'retro_basic_dojo_code_v1';
 const STORAGE_ASM_KEY = 'retro_basic_dojo_asm_v1';
 const STORAGE_CRISP_DISPLAY_KEY = 'retro_basic_dojo_crisp_display_v1';
+const STORAGE_MSX1_SPEED_KEY = 'retro_basic_dojo_msx1_speed_v1';
 const STORAGE_LAYOUT_KEY = 'retro_basic_dojo_layout_v1';
 const DEFAULT_SPLIT_COL = 0.525;
 const DEFAULT_SPLIT_ROW = 0.36;
@@ -197,6 +199,7 @@ class RetroBasicDojoApp {
   private msxScreenMode = document.getElementById('msx-screen-mode') as HTMLElement;
   private msxGamepadBadge = document.getElementById('msx-gamepad-badge') as HTMLElement | null;
   private msxRunStatus = document.getElementById('msx-run-status') as HTMLElement;
+  private btnMsx1Speed = document.getElementById('btn-msx1-speed') as HTMLButtonElement;
   private btnCrispMode = document.getElementById('btn-crisp-mode') as HTMLButtonElement;
   private btnDebugLog = document.getElementById('btn-debug-log') as HTMLButtonElement;
   private debugLogBadge = document.getElementById('debug-log-badge') as HTMLElement;
@@ -252,6 +255,7 @@ class RetroBasicDojoApp {
   private splitRow = DEFAULT_SPLIT_ROW;
   private displayOutputMode: DisplayOutputMode = 'standard';
   private lastVisibilityCheckAt = 0;
+  private msx1SpeedMode = false;
   private crispDisplayEnabled = false;
   private colorCodingEnabled = false;
   private nodeViewEnabled = false;
@@ -308,6 +312,7 @@ class RetroBasicDojoApp {
     lastError: null,
     lastFixes: [],
     fullscreen: false,
+    msx1SpeedMode: false,
     crispDisplayEnabled: false,
     crispScale: 0,
     displayOutputMode: 'standard',
@@ -392,6 +397,7 @@ class RetroBasicDojoApp {
     this.restorePaneSizesSync();
     this.bindPaneSplitters();
     this.restoreCrispDisplaySync();
+    this.restoreMsx1SpeedSync();
     this.syncBinDiskUi();
 
     // Load default sample and boot directly into the workspace
@@ -629,16 +635,41 @@ class RetroBasicDojoApp {
     this.setDisplayOutputMode('standard', false);
   }
 
+  private parseSavedMsx1Speed(saved: string | null): boolean | null {
+    if (saved === '1' || saved === 'true' || saved === 'msx1') return true;
+    if (saved === '0' || saved === 'false' || saved === 'fast') return false;
+    return null;
+  }
+
+  private restoreMsx1SpeedSync(): void {
+    try {
+      const saved = window.localStorage?.getItem(STORAGE_MSX1_SPEED_KEY) ?? null;
+      const parsed = this.parseSavedMsx1Speed(saved);
+      if (parsed !== null) {
+        this.setMsx1SpeedMode(parsed, false, false);
+        return;
+      }
+    } catch {
+      // Ignore sandboxed iframe SecurityError
+    }
+    this.setMsx1SpeedMode(false, false, false);
+  }
+
   private async hydrateSavedCode(): Promise<void> {
-    const [saved, savedAsm, savedCrisp, savedLayout] = await Promise.all([
+    const [saved, savedAsm, savedCrisp, savedMsx1Speed, savedLayout] = await Promise.all([
       loadSavedValue(STORAGE_CODE_KEY),
       loadSavedValue(STORAGE_ASM_KEY),
       loadSavedValue(STORAGE_CRISP_DISPLAY_KEY),
+      loadSavedValue(STORAGE_MSX1_SPEED_KEY),
       loadSavedValue(STORAGE_LAYOUT_KEY),
     ]);
     const savedMode = this.parseSavedOutputMode(savedCrisp);
     if (savedMode) {
       this.setDisplayOutputMode(savedMode, false);
+    }
+    const parsedMsx1Speed = this.parseSavedMsx1Speed(savedMsx1Speed);
+    if (parsedMsx1Speed !== null) {
+      this.setMsx1SpeedMode(parsedMsx1Speed, false, false);
     }
     const parsedLayout = this.parseSavedLayout(savedLayout);
     if (parsedLayout) {
@@ -1026,6 +1057,14 @@ class RetroBasicDojoApp {
       this.audio.unlock();
       this.audio.playClick();
       this.clearDebugLogs();
+    });
+
+    // MSX1 3.58MHz / MSX1 BASIC speed throttling toggle (⚡ 高速 ↔ 🐢 MSX1速度)
+    this.btnMsx1Speed.addEventListener('click', () => {
+      this.audio.unlock();
+      this.audio.playClick();
+      this.btnMsx1Speed.blur();
+      this.setMsx1SpeedMode(!this.msx1SpeedMode, true, true);
     });
 
     // Output mode toggle (標準2D ↔ 高画質, unified single 2D canvas)
@@ -4574,6 +4613,48 @@ class RetroBasicDojoApp {
     this.guideBody.append(intro, grid);
   }
 
+  public setMsx1SpeedMode(
+    enabled: boolean,
+    persist = true,
+    showFeedback = false
+  ): void {
+    const next = Boolean(enabled);
+    this.msx1SpeedMode = next;
+    this.state.msx1SpeedMode = next;
+    this.interpreter.setMsx1SpeedMode(next);
+
+    this.btnMsx1Speed.classList.toggle('active', next);
+    this.btnMsx1Speed.setAttribute('aria-pressed', next ? 'true' : 'false');
+    this.btnMsx1Speed.textContent = next ? '🐢 MSX1速度' : '⚡ 高速';
+    this.btnMsx1Speed.title = next
+      ? '現在: MSX1実機相当速度（Z80 3.58MHz / MSX1 BASIC）— クリックで高速モードへ切替'
+      : '現在: 高速モード（快適動作）— クリックでMSX1実機相当速度（Z80 3.58MHz / MSX1 BASIC）へ切替';
+
+    if (persist) {
+      const val = next ? '1' : '0';
+      try {
+        window.localStorage?.setItem(STORAGE_MSX1_SPEED_KEY, val);
+      } catch {
+        // Ignore sandboxed iframe SecurityError
+      }
+      saveValue(STORAGE_MSX1_SPEED_KEY, val);
+    }
+
+    if (showFeedback) {
+      if (next) {
+        this.showToast('実行速度: 🐢 MSX1速度（Z80 3.58MHz / MSX1 BASIC相当）', 'info');
+      } else {
+        this.showToast('実行速度: ⚡ 高速モード（標準スピード）', 'info');
+      }
+    }
+  }
+
+  public toggleMsx1Speed(force?: boolean, persist = true): boolean {
+    const next = force !== undefined ? Boolean(force) : !this.msx1SpeedMode;
+    this.setMsx1SpeedMode(next, persist, false);
+    return this.msx1SpeedMode;
+  }
+
   public setDisplayOutputMode(
     mode: DisplayOutputMode,
     persist = true,
@@ -5135,6 +5216,9 @@ class RetroBasicDojoApp {
         /\.wav$/i.test(e.name) || isWavBuffer(e.bytes);
       const isTopLevelProgramEntry = (e: { name: string; bytes: Uint8Array }): boolean => {
         if (isDskEntry(e) || isCasEntry(e) || isWavEntry(e)) return false;
+        if (isNonExecutableAssetFilename(e.name) || /\.(TXT|DOC|MD|NFO|ME)$/i.test(e.name)) {
+          return false;
+        }
         if (
           /\.(BAS|LDR|BIN|ROM|MX1|MX2|COM|SC[0-8A-C]|SR[5-8A-C]|GE[5-8A-C]|ASM|Z80|S)$/i.test(e.name)
         ) {
@@ -6086,6 +6170,8 @@ class RetroBasicDojoApp {
         this.interpreter.setGamepadState(port, dir, trigA, trigB),
       pressKey: (key: string) => this.interpreter.pushInkey(key),
       toggleFullscreen: (enable?: boolean) => this.toggleFullscreen(enable),
+      toggleMsx1Speed: (enable?: boolean) => this.toggleMsx1Speed(enable),
+      setMsx1SpeedMode: (enable: boolean) => this.setMsx1SpeedMode(enable),
       toggleCrispDisplay: (enable?: boolean) => this.toggleCrispDisplay(enable),
       setDisplayOutputMode: (mode: DisplayOutputMode) => this.setDisplayOutputMode(mode),
       applyAutoFixes: () => this.applyAutoFixes(),

@@ -167,11 +167,22 @@ const MSX_BIOS_NAMES: Record<number, string> = {
   0x269a: 'DECADD',
   0x27e6: 'DECMUL',
   0x289f: 'DECDIV',
+  0x2993: 'COS',
+  0x29ac: 'SIN',
+  0x29fb: 'TAN',
+  0x2a14: 'ATN',
+  0x2a72: 'LOG',
+  0x2ab1: 'SQR',
+  0x2b4a: 'EXP',
+  0x2bdf: 'RND',
   0x2c4d: 'MAF',
   0x2f4d: 'ICOMP',
+  0x2f5c: 'XDCOMP',
   0x2f8a: 'FRCINT',
   0x2fb2: 'FRCSNG',
   0x303a: 'FRCDBL',
+  0x30be: 'FIX',
+  0x30cf: 'INT',
   0x3193: 'IMULT',
   0x31e6: 'IDIV',
   0x3299: 'FIN',
@@ -445,6 +456,10 @@ const STATEMENT_KEYWORDS = [
 const Z80_YIELD_SIGNAL = Symbol('Z80_YIELD');
 const INPUT_YIELD_SIGNAL = Symbol('INPUT_YIELD');
 const Z80_STEPS_PER_FRAME = 5_000;
+// MSX1 3.579545 MHz Z80 (~59,659 T-states / 60Hz frame, accounting for M1 wait states & VBlank ISR)
+const Z80_MSX1_STEPS_PER_FRAME = 3_600;
+// MSX1 BASIC (~700-850 simple statements/sec; e.g. FOR I=1 TO 1000:NEXT ≈ 1.2s)
+const MSX1_BASIC_STMTS_PER_FRAME = 14;
 
 type UsrStringArgLoc =
   | { kind: 'array'; name: string; indices: number[] }
@@ -520,11 +535,15 @@ export class BasicInterpreter {
   private isDirectNewsttProgram = false;
   private pendingRomPostBoot: {
     romLabel: string;
+    romName: string;
     headerBase: number;
     statementAddr: number;
     deviceAddr: number;
     textAddr: number;
     romSlotReg: number;
+    postInitSlotReg: number;
+    preInitTxttab: number;
+    preInitRamSnapshot: Uint8Array;
     initReturned: boolean;
     pendingHooks: Array<{ name: string; addr: number }>;
   } | null = null;
@@ -613,6 +632,16 @@ export class BasicInterpreter {
 
   // MSX BASIC 4.0/4.1 turbo R CPU mode (0=Z80, 1=R800 ROM, 2=R800 DRAM)
   public cpuMode = 0;
+  // User-togglable MSX1 3.58MHz / MSX1 BASIC speed throttling mode (persists across RUN/reset)
+  private msx1SpeedMode = false;
+
+  public setMsx1SpeedMode(enabled: boolean): void {
+    this.msx1SpeedMode = Boolean(enabled);
+  }
+
+  public isMsx1SpeedMode(): boolean {
+    return this.msx1SpeedMode;
+  }
   private kanjiMode: number | null = null;
   private useKanjiByteStrings = false;
   // MSX Kanji ROM I/O port latches (17-bit byte address: A16..A11 from &HD9/&HDB, A10..A5 from &HD8/&HDA, A4..A0 auto-inc)
@@ -2454,7 +2483,11 @@ export class BasicInterpreter {
       }
     }
     this.audio.tickPsgEnvelope();
-    const effectiveBudget = this.cpuMode > 0 ? budget * 3 : budget;
+    const effectiveBudget = this.msx1SpeedMode
+      ? MSX1_BASIC_STMTS_PER_FRAME
+      : this.cpuMode > 0
+        ? budget * 3
+        : budget;
 
     // Advance 60Hz stick hold timers (even during poll cooldown) and reset per-step latches
     this.strigStepLatch.fill(null);
@@ -2536,7 +2569,7 @@ export class BasicInterpreter {
     this.putSpriteThisStep = false;
     this.visibleSpritePlanesThisStep.clear();
     this.yieldBeforeCurrentStmt = false;
-    this.yieldCooldownFrames = this.cpuMode > 0 ? 1 : 2;
+    this.yieldCooldownFrames = this.msx1SpeedMode ? 0 : this.cpuMode > 0 ? 1 : 2;
     this.visualChangedThisStep = false;
     this.scrolledThisStep = false;
     this.bgColorChangesThisStep = 0;
@@ -2704,7 +2737,10 @@ export class BasicInterpreter {
           break;
         }
         if (this.extraStepCost > 0) {
-          executed += this.extraStepCost;
+          const scaledCost = this.msx1SpeedMode
+            ? Math.max(1, Math.round((this.extraStepCost * MSX1_BASIC_STMTS_PER_FRAME) / 120))
+            : this.extraStepCost;
+          executed += scaledCost;
           this.currentStepExecuted = executed;
           this.extraStepCost = 0;
         }
@@ -2728,11 +2764,11 @@ export class BasicInterpreter {
           (jumpedBack ||
             (this.firstStickPollExecuted >= 0 && executed - this.firstStickPollExecuted >= 28))
         ) {
-          this.pollCooldownFrames = this.cpuMode > 0 ? 1 : 2;
+          this.pollCooldownFrames = this.msx1SpeedMode ? 0 : this.cpuMode > 0 ? 1 : 2;
           break;
         }
         if (this.putSpriteThisStep && jumpedBack && this.forStack.length === 0) {
-          this.pollCooldownFrames = this.cpuMode > 0 ? 1 : 2;
+          this.pollCooldownFrames = this.msx1SpeedMode ? 0 : this.cpuMode > 0 ? 1 : 2;
           break;
         }
         if (
@@ -5960,6 +5996,9 @@ export class BasicInterpreter {
   }
 
   private getZ80FrameStepBudget(): number {
+    if (this.msx1SpeedMode) {
+      return Z80_MSX1_STEPS_PER_FRAME;
+    }
     return this.cpuMode > 0 ? Z80_STEPS_PER_FRAME * 2.5 : Z80_STEPS_PER_FRAME;
   }
 
@@ -6047,6 +6086,7 @@ export class BasicInterpreter {
     let romDiagSuffix = '';
     if (this.pendingRomPostBoot && !this.pendingRomPostBoot.initReturned) {
       this.pendingRomPostBoot.initReturned = true;
+      this.pendingRomPostBoot.postInitSlotReg = postSlotReg;
       const hookSummary = this.describeInstalledRomHooks();
       const bankSummary = postBanks ? ` BANKS=[${postBanks.join(',')}]` : '';
       const himemNow = this.ram[0xfc4a] | (this.ram[0xfc4b] << 8);
@@ -6534,8 +6574,32 @@ export class BasicInterpreter {
     return active.length > 0 ? active.join(', ') : 'none';
   }
 
+  private clearStandaloneRomStubRam(): void {
+    const isStandaloneStub =
+      this.program.length <= 1 ||
+      (this.pcLine === this.program.length - 1 &&
+        this.program
+          .slice(0, this.pcLine)
+          .every((l) => /^\s*(?:REM\b|')/i.test(l.rawText)));
+    if (!isStandaloneStub) return;
+
+    const prevVarTab = (this.ram[0xf6c2] | (this.ram[0xf6c3] << 8)) & 0xffff;
+    const clearEnd =
+      prevVarTab > 0x8003 && prevVarTab <= 0x9000 ? prevVarTab : 0x8200;
+    this.ram.fill(0x00, 0x8000, clearEnd);
+    this.ram[0xf676] = 0x01;
+    this.ram[0xf677] = 0x80;
+    this.ram[0xf6c2] = 0x03;
+    this.ram[0xf6c3] = 0x80;
+    this.ram[0xf6c4] = 0x03;
+    this.ram[0xf6c5] = 0x80;
+    this.ram[0xf6c6] = 0x03;
+    this.ram[0xf6c7] = 0x80;
+  }
+
   private prepareRomPostBoot(
     romLabel: string,
+    romName: string,
     headerBase: number,
     romSlotReg: number
   ): { statementAddr: number; deviceAddr: number; textAddr: number } {
@@ -6580,13 +6644,23 @@ export class BasicInterpreter {
     this.cartRomDevAddr = deviceAddr;
     this.cartRomSlotReg = romSlotReg;
 
+    const preInitTxttab = (this.ram[0xf676] | (this.ram[0xf677] << 8)) & 0xffff;
+    const preInitRamSnapshot = new Uint8Array(64);
+    for (let i = 0; i < preInitRamSnapshot.length; i++) {
+      preInitRamSnapshot[i] = this.ram[(preInitTxttab + i) & 0xffff];
+    }
+
     this.pendingRomPostBoot = {
       romLabel,
+      romName,
       headerBase,
       statementAddr,
       deviceAddr,
       textAddr,
       romSlotReg,
+      postInitSlotReg: romSlotReg,
+      preInitTxttab,
+      preInitRamSnapshot,
       initReturned: false,
       pendingHooks: [
         { name: 'H.RUNC', addr: 0xfecb },
@@ -6695,22 +6769,26 @@ export class BasicInterpreter {
     this.ram[0xf6c7] = varTabHi;
   }
 
-  private runBasicProgramFromTxttab(startLine: number | null, reason: string): boolean {
+  private runBasicProgramFromTxttab(
+    startLine: number | null,
+    reason: string,
+    opts?: { preferCartRom?: boolean; guardRomSelfBloadName?: string }
+  ): boolean {
     const txttab = (this.ram[0xf676] | (this.ram[0xf677] << 8)) & 0xffff;
     let useCartRom = false;
     if (txttab >= 0x4000 && txttab < 0x8000) {
       if (!this.isCartRomAddr(txttab)) return false;
       useCartRom = true;
     } else if (txttab >= 0x8000) {
+      const canReadCartRom =
+        txttab < 0xc000 &&
+        this.isCartRomAddr(txttab) &&
+        (this.readCartRomByte(txttab) | (this.readCartRomByte((txttab + 1) & 0xffff) << 8)) !== 0;
       const ramNext = this.ram[txttab] | (this.ram[(txttab + 1) & 0xffff] << 8);
-      if (ramNext === 0) {
-        if (txttab < 0xc000 && this.isCartRomAddr(txttab)) {
-          const romNext =
-            this.readCartRomByte(txttab) | (this.readCartRomByte((txttab + 1) & 0xffff) << 8);
-          if (romNext !== 0) {
-            useCartRom = true;
-          }
-        }
+      if (opts?.preferCartRom && canReadCartRom) {
+        useCartRom = true;
+      } else if (ramNext === 0 && canReadCartRom) {
+        useCartRom = true;
       }
     } else {
       return false;
@@ -6779,6 +6857,21 @@ export class BasicInterpreter {
     const parsed = this.parseProgram(fixResult.code);
     if (parsed.lines.length === 0) return false;
 
+    if (opts?.guardRomSelfBloadName) {
+      const escapedRomName = opts.guardRomSelfBloadName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const selfBloadRe = new RegExp(`^\\s*\\d*\\s*BLOAD\\s*"[^"]*${escapedRomName}"\\s*,\\s*R\\b`, 'i');
+      const nonCommentLines = parsed.lines.filter(
+        (l) => !/^\s*\d*\s*(?:REM\b|')/i.test(l.rawText) && l.rawText.trim().length > 0
+      );
+      if (nonCommentLines.length > 0 && nonCommentLines.every((l) => selfBloadRe.test(l.rawText))) {
+        this.debugLog.info(
+          'BASIC',
+          `${reason}: TXTTAB (${hex16(txttab)}) が同一ROMの BLOAD ローダ自身のため再起動をスキップ`
+        );
+        return false;
+      }
+    }
+
     this.program = parsed.lines;
     this.dataPool = parsed.dataPool;
     this.lineIndexMap.clear();
@@ -6799,7 +6892,7 @@ export class BasicInterpreter {
     const firstPreview = parsed.lines[0]?.rawText.slice(0, 60) ?? '';
     this.debugLog.info(
       'BASIC',
-      `${reason}: TXTTAB (${hex16(txttab)}) のBASICプログラムを起動 (${this.program.length}行)`,
+      `${reason}: TXTTAB (${hex16(txttab)}${useCartRom ? ' ROM' : ''}) のBASICプログラムを起動 (${this.program.length}行)`,
       { detail: `先頭行: ${firstPreview}` }
     );
     return true;
@@ -6950,11 +7043,38 @@ export class BasicInterpreter {
       }
     }
     const txttab = (this.ram[0xf676] | (this.ram[0xf677] << 8)) & 0xffff;
+    const txttabMoved = txttab !== info.preInitTxttab;
+    let ramChangedAtTxttab = txttabMoved;
+    if (!ramChangedAtTxttab) {
+      for (let i = 0; i < info.preInitRamSnapshot.length; i++) {
+        if (this.ram[(txttab + i) & 0xffff] !== info.preInitRamSnapshot[i]) {
+          ramChangedAtTxttab = true;
+          break;
+        }
+      }
+    }
+    const ramNext =
+      txttab >= 0x8000 && txttab < 0xf000
+        ? this.ram[txttab] | (this.ram[(txttab + 1) & 0xffff] << 8)
+        : 0;
+    const hasNewRamBasic = ramChangedAtTxttab && ramNext !== 0;
+    const romNext =
+      txttab >= 0x4000 && txttab < 0xc000 && this.isCartRomAddr(txttab)
+        ? this.readCartRomByte(txttab) | (this.readCartRomByte((txttab + 1) & 0xffff) << 8)
+        : 0;
+    // Only consider ROM-resident BASIC at TXTTAB when the ROM itself moved TXTTAB (e.g. &H8011)
+    // or placed TXTTAB in Page 1 (&H4000..&H7FFF), so plain machine-code ROMs that leave TXTTAB
+    // at &H8001 never have random ROM code mistaken for BASIC text.
+    const hasRomBasic = romNext !== 0 && (txttabMoved || txttab < 0x8000);
+    const page2WasCartRom = ((info.postInitSlotReg >> 4) & 0x03) === 2;
+    const preferCartRom =
+      hasRomBasic && (txttab < 0x8000 || !hasNewRamBasic || (txttabMoved && page2WasCartRom));
     if (
-      txttab >= 0x8000 &&
-      txttab < 0xf000 &&
-      (this.ram[txttab] | (this.ram[(txttab + 1) & 0xffff] << 8)) !== 0 &&
-      this.runBasicProgramFromTxttab(null, `${info.romLabel} post-boot`)
+      (hasNewRamBasic || hasRomBasic) &&
+      this.runBasicProgramFromTxttab(null, `${info.romLabel} post-boot`, {
+        preferCartRom,
+        guardRomSelfBloadName: info.romName,
+      })
     ) {
       return true;
     }
@@ -7132,8 +7252,11 @@ export class BasicInterpreter {
         const p2Slot = headerBase === 0x8000 || (execAddr >= 0x8000 && execAddr < 0xc000) ? 2 : 3;
         const romSlotReg = ((3 << 6) | (p2Slot << 4) | (2 << 2) | 0) & 0xff;
         const romLabel = `MegaROM "${binFile.name}" (${mapper.label})`;
+        if (autoRun) {
+          this.clearStandaloneRomStubRam();
+        }
         const hdrVecs = autoRun
-          ? this.prepareRomPostBoot(romLabel, headerBase, romSlotReg)
+          ? this.prepareRomPostBoot(romLabel, binFile.name, headerBase, romSlotReg)
           : { statementAddr: 0, deviceAddr: 0, textAddr: 0 };
         const extraVecs: string[] = [];
         if (hdrVecs.statementAddr) extraVecs.push(`STMT=${hex16(hdrVecs.statementAddr)}`);
@@ -7150,25 +7273,6 @@ export class BasicInterpreter {
         );
 
         if (autoRun) {
-          const isStandaloneStub =
-            this.program.length <= 1 ||
-            (this.pcLine === this.program.length - 1 &&
-              this.program
-                .slice(0, this.pcLine)
-                .every((l) => /^\s*(?:REM\b|')/i.test(l.rawText)));
-          if (isStandaloneStub) {
-            this.ram[0x8000] = 0x00;
-            this.ram[0x8001] = 0x00;
-            this.ram[0x8002] = 0x00;
-            this.ram[0xf676] = 0x01;
-            this.ram[0xf677] = 0x80;
-            this.ram[0xf6c2] = 0x03;
-            this.ram[0xf6c3] = 0x80;
-            this.ram[0xf6c4] = 0x03;
-            this.ram[0xf6c5] = 0x80;
-            this.ram[0xf6c6] = 0x03;
-            this.ram[0xf6c7] = 0x80;
-          }
           this.primarySlotReg = romSlotReg;
           this.runZ80Routine(execAddr, 0, romLabel, 'stmt');
           return this.continueRomPostBoot(true);
@@ -7205,23 +7309,32 @@ export class BasicInterpreter {
       const execAddr = hasOffset
         ? (binFile.execAddr + offset) & 0xffff
         : binFile.execAddr & 0xffff;
-      // Configure Primary Slot Register (&HA8) for Cartridge ROM in Slot 2:
-      //   Page 3 (&HC000..&HFFFF): Slot 3 (Main RAM / Stack / System Work Area)
-      //   Page 2 (&H8000..&HBFFF): Slot 2 if ROM spans Page 2, else Slot 3 (RAM)
-      //   Page 1 (&H4000..&H7FFF): Slot 2 if ROM spans Page 1, else Slot 0 (BASIC ROM)
-      //   Page 0 (&H0000..&H3FFF): Slot 0 (Main BIOS ROM) unless INIT itself is in Page 0
-      const p3 = 3;
-      const p2 = loadAddr <= 0xbfff && mappedEnd >= 0x8000 ? 2 : 3;
-      const p1 = loadAddr <= 0x7fff && mappedEnd >= 0x4000 ? 2 : 0;
-      const p0 = execAddr < 0x4000 && loadAddr < 0x4000 ? 2 : 0;
-      const romSlotReg = ((p3 << 6) | (p2 << 4) | (p1 << 2) | p0) & 0xff;
       const headerBase =
         binFile.romHeaderOffset !== undefined && binFile.romHeaderOffset >= 0
           ? (loadAddr + binFile.romHeaderOffset) & 0xffff
           : -1;
+      // Configure Primary Slot Register (&HA8) for Cartridge ROM in Slot 2:
+      //   Page 3 (&HC000..&HFFFF): Slot 3 (Main RAM / Stack / System Work Area)
+      //   Page 2 (&H8000..&HBFFF): Slot 2 if ROM spans Page 2, else Slot 3 (RAM)
+      //   Page 1 (&H4000..&H7FFF): Slot 0 (BASIC ROM) when the "AB" header lives only in Page 2 (&H8000)
+      //     matching real MSX BIOS Page-2 cartridge boot; otherwise Slot 2 if ROM spans Page 1, else Slot 0.
+      //   Page 0 (&H0000..&H3FFF): Slot 0 (Main BIOS ROM) unless INIT itself is in Page 0
+      const p3 = 3;
+      const p2 = loadAddr <= 0xbfff && mappedEnd >= 0x8000 ? 2 : 3;
+      const p1 =
+        headerBase === 0x8000 && execAddr >= 0x8000
+          ? 0
+          : loadAddr <= 0x7fff && mappedEnd >= 0x4000
+            ? 2
+            : 0;
+      const p0 = execAddr < 0x4000 && loadAddr < 0x4000 ? 2 : 0;
+      const romSlotReg = ((p3 << 6) | (p2 << 4) | (p1 << 2) | p0) & 0xff;
       const romLabel = `ROM "${binFile.name}"`;
+      if (autoRun) {
+        this.clearStandaloneRomStubRam();
+      }
       const hdrVecs = autoRun
-        ? this.prepareRomPostBoot(romLabel, headerBase, romSlotReg)
+        ? this.prepareRomPostBoot(romLabel, binFile.name, headerBase, romSlotReg)
         : { statementAddr: 0, deviceAddr: 0, textAddr: 0 };
       const extraVecs: string[] = [];
       if (hdrVecs.statementAddr) extraVecs.push(`STMT=${hex16(hdrVecs.statementAddr)}`);
@@ -7238,19 +7351,6 @@ export class BasicInterpreter {
       );
 
       if (autoRun) {
-        if (this.program.length <= 1) {
-          this.ram[0x8000] = 0x00;
-          this.ram[0x8001] = 0x00;
-          this.ram[0x8002] = 0x00;
-          this.ram[0xf676] = 0x01;
-          this.ram[0xf677] = 0x80;
-          this.ram[0xf6c2] = 0x03;
-          this.ram[0xf6c3] = 0x80;
-          this.ram[0xf6c4] = 0x03;
-          this.ram[0xf6c5] = 0x80;
-          this.ram[0xf6c6] = 0x03;
-          this.ram[0xf6c7] = 0x80;
-        }
         this.primarySlotReg = romSlotReg;
         const rawHeaderInit =
           headerBase >= 0
@@ -11611,9 +11711,79 @@ export class BasicInterpreter {
     return true;
   }
 
+  private getMsx1BiosExtraSteps(a16: number): number {
+    switch (a16) {
+      case 0x004a: // RDVRM (base +12 -> total ~20)
+      case 0x004d: // WRTVRM
+      case 0x07cd: // WRTVRM (MSX1 ROM internal)
+      case 0x0174: // NRDVRM
+      case 0x0177: // NWRVRM
+        return 8;
+      case 0x0047: // WRTVDP
+      case 0x0050: // SETRD
+      case 0x0053: // SETWRT
+      case 0x016e: // NSETRD
+      case 0x0171: // NSTWRT
+        return 12;
+      case 0x0093: // WRTPSG
+      case 0x0096: // RDPSG
+        return 8;
+      case 0x0018: // OUTDO
+      case 0x008d: // GRPPRT
+      case 0x00a2: // CHPUT
+        return 80;
+      case 0x00c3: // CLS
+        return 300;
+      case 0x00d5: // GTSTCK (base +60 -> total ~80)
+        return 20;
+      case 0x00d8: // GTTRIG (base +40 -> total ~50)
+      case 0x0141: // SNSMAT
+        return 10;
+      case 0x00db: // GTPAD
+        return 40;
+      case 0x268c: // DECSUB
+      case 0x269a: // DECADD
+      case 0x27e6: // DECMUL
+      case 0x289f: // DECDIV
+        return 90;
+      case 0x2993: // COS
+      case 0x29ac: // SIN
+      case 0x29fb: // TAN
+      case 0x2a14: // ATN
+      case 0x2a72: // LOG
+      case 0x2ab1: // SQR
+      case 0x2b4a: // EXP
+        return 260;
+      case 0x2bdf: // RND
+        return 120;
+      case 0x2c4d: // MAF
+      case 0x2f4d: // ICOMP
+      case 0x2f5c: // XDCOMP
+        return 15;
+      case 0x2f8a: // FRCINT
+      case 0x2fb2: // FRCSNG
+      case 0x303a: // FRCDBL
+      case 0x30be: // FIX
+      case 0x30cf: // INT
+        return 35;
+      case 0x3193: // IMULT
+      case 0x31e6: // IDIV
+        return 40;
+      case 0x3299: // FIN
+      case 0x3425: // FOUT
+      case 0x3426: // PUFOUT
+        return 80;
+      default:
+        return 6;
+    }
+  }
+
   private handleBiosCall(addr: number, cpu: Z80Cpu): boolean | 'wait' {
     const a16 = addr & 0xffff;
     const handled = this.execBiosCall(a16, cpu);
+    if (handled === true && this.msx1SpeedMode) {
+      cpu.extraBiosSteps += this.getMsx1BiosExtraSteps(a16);
+    }
     if (handled && MSX_BIOS_ENABLES_INT.has(a16)) {
       cpu.iff1 = true;
       cpu.iff2 = true;
@@ -12389,6 +12559,35 @@ export class BasicInterpreter {
         this.ram[0xf663] = byteLen;
         return true;
       }
+      case 0x2993: // COS: DAC = cos(DAC) (double precision)
+      case 0x29ac: // SIN: DAC = sin(DAC)
+      case 0x29fb: // TAN: DAC = tan(DAC)
+      case 0x2a14: // ATN: DAC = atan(DAC)
+      case 0x2a72: // LOG: DAC = ln(DAC)
+      case 0x2ab1: // SQR: DAC = sqrt(DAC)
+      case 0x2b4a: { // EXP: DAC = exp(DAC)
+        const val = this.readDacNumber();
+        let res = 0;
+        if (a16 === 0x2993) res = Math.cos(val);
+        else if (a16 === 0x29ac) res = Math.sin(val);
+        else if (a16 === 0x29fb) res = Math.tan(val);
+        else if (a16 === 0x2a14) res = Math.atan(val);
+        else if (a16 === 0x2a72) res = val > 0 ? Math.log(val) : 0;
+        else if (a16 === 0x2ab1) res = val >= 0 ? Math.sqrt(val) : 0;
+        else res = Math.exp(val);
+        this.writeMsxFloat(0xf7f6, res, 8);
+        this.ram[0xf663] = 8;
+        return true;
+      }
+      case 0x2bdf: { // RND: MSX1 Main ROM MATH-PACK RND(DAC) -> double-precision [0, 1) in DAC & RNDX (&HF857)
+        const arg = this.readDacNumber();
+        const r = this.nextMsxRnd(arg);
+        this.writeMsxFloat(0xf7f6, r, 8);
+        this.writeMsxFloat(0xf857, r, 8);
+        this.ram[0xf663] = 8;
+        cpu.hl = 0xf7f6;
+        return true;
+      }
       case 0x2c4d: { // MAF: Move DAC (&HF7F6..&HF7FD) to ARG (&HF847..&HF84E)
         for (let i = 0; i < 8; i++) {
           this.ram[0xf847 + i] = this.ram[0xf7f6 + i];
@@ -12410,9 +12609,27 @@ export class BasicInterpreter {
         }
         return true;
       }
+      case 0x2f5c: { // XDCOMP: Compare DAC (&HF7F6) vs ARG (&HF847) -> A=-1/0/+1, flags C/Z/S
+        const vt = this.ram[0xf663] & 0xff;
+        const byteLen: 4 | 8 = vt === 4 ? 4 : 8;
+        const dacVal = this.readMsxFloat(0xf7f6, byteLen);
+        const argVal = this.readMsxFloat(0xf847, byteLen);
+        cpu.f &= ~(FLAG_C | FLAG_Z | FLAG_S | FLAG_PV);
+        if (dacVal < argVal) {
+          cpu.a = 0xff;
+          cpu.f |= FLAG_C | FLAG_S;
+        } else if (dacVal === argVal) {
+          cpu.a = 0x00;
+          cpu.f |= FLAG_Z;
+        } else {
+          cpu.a = 0x01;
+        }
+        return true;
+      }
       case 0x2f8a: { // FRCINT: Force DAC to 16-bit signed integer in DAC+2 (&HF7F8..&HF7F9), VALTYP=2
         const vt = this.ram[0xf663] & 0xff;
         if (vt === 2) {
+          cpu.hl = (this.ram[0xf7f8] & 0xff) | ((this.ram[0xf7f9] & 0xff) << 8);
           cpu.f |= FLAG_C;
           return true;
         }
@@ -12443,6 +12660,18 @@ export class BasicInterpreter {
           const val = this.readDacNumber();
           this.writeMsxFloat(0xf7f6, val, 8);
           this.ram[0xf663] = 8;
+        }
+        return true;
+      }
+      case 0x30be: // FIX: Truncate DAC toward zero (preserving VALTYP)
+      case 0x30cf: { // INT: Floor DAC toward -infinity (preserving VALTYP)
+        const vt = this.ram[0xf663] & 0xff;
+        if (vt === 4 || vt === 8) {
+          const byteLen: 4 | 8 = vt === 4 ? 4 : 8;
+          const val = this.readMsxFloat(0xf7f6, byteLen);
+          const res = a16 === 0x30be ? Math.trunc(val) : Math.floor(val);
+          this.writeMsxFloat(0xf7f6, res, byteLen);
+          this.ram[0xf663] = byteLen;
         }
         return true;
       }
@@ -12545,6 +12774,23 @@ export class BasicInterpreter {
     if (vt === 4) return this.readMsxFloat(0xf7f6, 4);
     if (vt === 8) return this.readMsxFloat(0xf7f6, 8);
     return 0;
+  }
+
+  private nextMsxRnd(arg: number): number {
+    if (arg === 0) {
+      return this.lastRnd;
+    }
+    if (arg < 0) {
+      // Reseed PRNG deterministically from negative seed (e.g. RND(-TIME))
+      const seedBits = Math.floor(Math.abs(arg) * 2654435761) ^ 0x9e3779b9;
+      this.rngState = (seedBits >>> 0) || 1;
+    }
+    // Mulberry32 step -> uniform [0, 1)
+    this.rngState = (this.rngState + 0x6d2b79f5) >>> 0;
+    let t = Math.imul(this.rngState ^ (this.rngState >>> 15), 1 | this.rngState);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    this.lastRnd = ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    return this.lastRnd;
   }
 
   private execMsxFin(cpu: Z80Cpu): void {
@@ -16276,20 +16522,7 @@ export class BasicInterpreter {
     switch (name) {
       case 'RND': {
         const arg = args.length > 0 ? num0 : 1;
-        if (arg === 0) {
-          return this.lastRnd;
-        }
-        if (arg < 0) {
-          // Reseed PRNG deterministically from negative seed (e.g. RND(-TIME))
-          const seedBits = Math.floor(Math.abs(arg) * 2654435761) ^ 0x9e3779b9;
-          this.rngState = (seedBits >>> 0) || 1;
-        }
-        // Mulberry32 step -> uniform [0, 1)
-        this.rngState = (this.rngState + 0x6d2b79f5) >>> 0;
-        let t = Math.imul(this.rngState ^ (this.rngState >>> 15), 1 | this.rngState);
-        t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-        this.lastRnd = ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-        return this.lastRnd;
+        return this.nextMsxRnd(arg);
       }
       case 'INT':
         return Math.floor(num0);
