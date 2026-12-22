@@ -127,6 +127,7 @@ const KNOWN_STMT_START = new Set([
   'INTERVAL', 'RESUME', 'ERROR', 'CALL', 'OPEN', 'CLOSE', 'BLOAD', 'BSAVE',
   'FILES', 'KILL', 'NAME', 'LOAD', 'SAVE', 'MERGE', 'CHAIN', 'RUN', 'KANJI', 'ANK',
   'PCMPLAY', 'PCMREC', 'MID$', 'TIME', 'VDP', 'BASE', 'GET', 'GETTIME', 'GETDATE',
+  'MAX', 'MAXFILES',
 ]);
 
 /**

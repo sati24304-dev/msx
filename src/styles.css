@@ -1780,6 +1780,11 @@ body.is-resizing-row * {
   image-rendering: crisp-edges;
   touch-action: none;
   background: transparent;
+  outline: none;
+}
+
+#msx-canvas:focus {
+  outline: none;
 }
 
 .msx-screen-stage.is-crisp #msx-canvas {

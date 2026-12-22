@@ -119,7 +119,7 @@ export class Z80Cpu {
   private entrySp = 0xf180;
   private consecutiveNops = 0;
   private nopSlideCount = 0;
-  private recentPcs = new Uint16Array(8);
+  private recentPcs = new Uint16Array(32);
   private recentIdx = 0;
   private recentCount = 0;
   private bus: Z80Bus;
@@ -207,7 +207,7 @@ export class Z80Cpu {
     const count = Math.min(maxEntries, this.recentCount);
     const out: Array<{ pc: number; bytes: number[] }> = [];
     for (let i = count; i > 0; i--) {
-      const idx = (this.recentIdx - i + 8) & 7;
+      const idx = (this.recentIdx - i + 32) & 31;
       const pc = this.recentPcs[idx];
       out.push({
         pc,
@@ -907,8 +907,8 @@ export class Z80Cpu {
     this.r = (this.r & 0x80) | ((this.r + 1) & 0x7f);
     const instrPc = this.pc;
     this.recentPcs[this.recentIdx] = instrPc;
-    this.recentIdx = (this.recentIdx + 1) & 7;
-    if (this.recentCount < 8) this.recentCount++;
+    this.recentIdx = (this.recentIdx + 1) & 31;
+    if (this.recentCount < 32) this.recentCount++;
     const op = this.fetch8();
     if (op === 0x00) {
       this.consecutiveNops++;

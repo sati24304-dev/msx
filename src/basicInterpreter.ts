@@ -162,6 +162,21 @@ const MSX_BIOS_NAMES: Record<number, string> = {
   0x0183: 'GETCPU',
   // MSX1 Main BIOS ROM internal entry points called directly by some MSX1 machine-code routines
   0x07cd: 'WRTVRM (MSX1 ROM)',
+  // MSX1 Main ROM MATH-PACK routines (called directly by MSX-BACON / compiled BASIC binaries)
+  0x268c: 'DECSUB',
+  0x269a: 'DECADD',
+  0x27e6: 'DECMUL',
+  0x289f: 'DECDIV',
+  0x2c4d: 'MAF',
+  0x2f4d: 'ICOMP',
+  0x2f8a: 'FRCINT',
+  0x2fb2: 'FRCSNG',
+  0x303a: 'FRCDBL',
+  0x3193: 'IMULT',
+  0x31e6: 'IDIV',
+  0x3299: 'FIN',
+  0x3425: 'FOUT',
+  0x3426: 'PUFOUT',
 };
 
 /**
@@ -264,6 +279,12 @@ interface ArrayEntry {
   data: BasicVal[];
 }
 
+interface FieldDef {
+  varName: string;
+  offset: number;
+  length: number;
+}
+
 interface VirtualFileHandle {
   filename: string;
   mode: 'INPUT' | 'OUTPUT' | 'APPEND' | 'RANDOM';
@@ -271,6 +292,12 @@ interface VirtualFileHandle {
   lines: string[];
   readIdx: number;
   colIdx?: number;
+  recordLen?: number;
+  rawBytes?: Uint8Array;
+  recordBuffer?: Uint8Array;
+  fields?: FieldDef[];
+  currentRecord?: number;
+  dirty?: boolean;
 }
 
 interface ForFrame {
@@ -327,6 +354,8 @@ const STATEMENT_KEYWORDS = [
   'GETTIME',
   'GETDATE',
   'OPTION BASE',
+  'MAX FILES',
+  'MAXFILES',
   'INTERVAL',
   'PALETTE',
   'PCMPLAY',
@@ -364,6 +393,7 @@ const STATEMENT_KEYWORDS = [
   'BLOAD',
   'BSAVE',
   'FILES',
+  'FIELD',
   'MERGE',
   'CHAIN',
   'ERROR',
@@ -389,6 +419,8 @@ const STATEMENT_KEYWORDS = [
   'SAVE',
   'WAIT',
   'WEND',
+  'LSET',
+  'RSET',
   'MID$',
   'TIME',
   'BASE',
@@ -405,6 +437,8 @@ const STATEMENT_KEYWORDS = [
   'OUT',
   'VDP',
   'ANK',
+  'GET',
+  'PUT',
   'ON',
 ];
 
@@ -472,6 +506,7 @@ export class BasicInterpreter {
   private romDiskFiles = new Map<string, VirtualBinFile>();
   private romDiskVolume: SectorFat12Volume | null = null;
   private romDiskMountAttempted = false;
+  private romDiskHimem = 0;
   private z80InStepSlice = false;
   private inHookFileDispatch = false;
   private cartRomStartAddr = 0x4000;
@@ -559,6 +594,7 @@ export class BasicInterpreter {
   // 8255 PPI state: Port A (&HA8) = primary slot select (default &HF0: P3/P2=Slot3 RAM, P1/P0=Slot0 ROM)
   private primarySlotReg = 0xf0;
   private secondarySlotRegs = new Uint8Array(4);
+  private recentEnasltLog: string[] = [];
   private ppiPortC = 0;
   private ppiControl = 0x82;
   private activeZ80Task: ActiveZ80Task | null = null;
@@ -977,20 +1013,39 @@ export class BasicInterpreter {
     this.romDiskFiles.clear();
     this.romDiskVolume = null;
     this.romDiskMountAttempted = false;
+    this.romDiskHimem = 0;
   }
 
   /**
    * Reads a single 512-byte logical sector from an active Disk-ROM / MegaROM
    * via its installed H.PHYD (&HFFA7) hook (MSX PHYDIO convention: CF=0 read,
    * A=0 drive A:, B=1 sector, C=mediaDesc, DE=sector, HL=buffer in Page 3 RAM).
-   * Preserves all Z80 registers, slot/mapper banks, and scratch RAM contents.
+   * Preserves all Z80 registers, slot/mapper banks, scratch buffer, and stack RAM.
    */
   private readRomDiskSectorViaPhydio(sector: number, mediaDesc: number): Uint8Array | null {
     if (this.z80InStepSlice) return null;
     const op = this.ram[0xffa7];
     if (op === 0xc9 || op === 0x00) return null;
 
-    const scratchAddr = 0xd000;
+    // Place 512B sector scratch buffer at &HC000..&HC1FF (Page 3 RAM) and keep SP
+    // strictly below the Disk-ROM's HIMEM work area (recorded at mount time) so
+    // BASIC programs running CLEAR 200,&HD000 never push SP into Disk-ROM buffers.
+    const scratchAddr = 0xc000;
+    const curHimem = this.ram[0xfc4a] | (this.ram[0xfc4b] << 8);
+    const mountHimem =
+      this.romDiskHimem >= 0xc600 && this.romDiskHimem <= 0xf380 ? this.romDiskHimem : 0;
+    const himemBound =
+      mountHimem > 0
+        ? mountHimem
+        : curHimem >= 0xc600 && curHimem <= 0xf380
+          ? curHimem
+          : 0xe800;
+    const safeTop = Math.min(0xf100, Math.max(0xc600, himemBound - 0x40));
+    const stkTop = this.ram[0xf674] | (this.ram[0xf675] << 8);
+    const sp = stkTop >= 0xc600 && stkTop <= safeTop ? stkTop : safeTop;
+    const stackBackupSize = 0x200;
+    const stackBackupBase = sp - stackBackupSize;
+
     const savedPrimarySlot = this.primarySlotReg;
     const savedInterSlot = this.interSlotReturnStack.slice();
     const savedMegaBanks = this.megaRom ? this.megaRom.getBanks() : null;
@@ -1018,9 +1073,10 @@ export class BasicInterpreter {
     for (let i = 0; i < 512; i++) {
       scratchBackup[i] = this.readZ80Memory(scratchAddr + i);
     }
-
-    const stkTop = this.ram[0xf674] | (this.ram[0xf675] << 8);
-    const sp = stkTop >= 0xd400 && stkTop <= 0xf180 ? stkTop : 0xf100;
+    const stackBackup = new Uint8Array(stackBackupSize);
+    for (let i = 0; i < stackBackupSize; i++) {
+      stackBackup[i] = this.readZ80Memory(stackBackupBase + i);
+    }
 
     try {
       this.primarySlotReg = 0xf0;
@@ -1052,6 +1108,9 @@ export class BasicInterpreter {
       this.z80InStepSlice = false;
       for (let i = 0; i < 512; i++) {
         this.writeZ80Memory(scratchAddr + i, scratchBackup[i]);
+      }
+      for (let i = 0; i < stackBackupSize; i++) {
+        this.writeZ80Memory(stackBackupBase + i, stackBackup[i]);
       }
       this.primarySlotReg = savedPrimarySlot;
       this.interSlotReturnStack = savedInterSlot;
@@ -1120,6 +1179,10 @@ export class BasicInterpreter {
 
     // Strategy 2: mount via Z80 H.PHYD (&HFFA7) sector reads (handles compressed / custom ROM-disks)
     if (hasPhyd && !this.z80InStepSlice) {
+      const himemNow = this.ram[0xfc4a] | (this.ram[0xfc4b] << 8);
+      if (himemNow >= 0xc600 && himemNow <= 0xf380) {
+        this.romDiskHimem = himemNow;
+      }
       const volume = mountSectorFat12Volume((sec, media) =>
         this.readRomDiskSectorViaPhydio(sec, media)
       );
@@ -1215,6 +1278,13 @@ export class BasicInterpreter {
 
       if (match) {
         const bytes = this.romDiskVolume.readFileBytes(match);
+        if (match.fileSize > 0 && bytes.length === 0) {
+          this.debugLog.warn(
+            'DISK',
+            `MegaROM 内蔵ディスク "${match.name}" の読込に失敗 (期待 ${match.fileSize}B / 取得 0B)`
+          );
+          return undefined;
+        }
         const parsed = parseBinFile(match.name, bytes, match.path);
         this.romDiskFiles.set(parsed.name, parsed);
         return parsed;
@@ -1673,6 +1743,11 @@ export class BasicInterpreter {
         this.pendingKeyInterrupts.push(keyNum);
       }
     }
+  }
+
+  public isInkeyPollingActive(): boolean {
+    if (this.status !== 'RUNNING') return false;
+    return this.waitingForBlockingKey || this.hostFrameTicks - this.lastInkeyPollTick <= 180;
   }
 
   public pushInkey(ch: string): void {
@@ -2398,11 +2473,8 @@ export class BasicInterpreter {
     // 60Hz VBlank: TMS9918A scans active sprites and latches S#0 bit 5 (C).
     // BIOS reads/clears S#0 and queues an ON SPRITE event if SPRITE ON or STOP (not inside handler).
     this.display.latchSpriteCollision();
-    if (this.display.consumeSpriteCollisionLatch()) {
-      if (
-        !this.inSpriteHandler &&
-        (this.spriteInterruptState === 'on' || this.spriteInterruptState === 'stop')
-      ) {
+    if (this.spriteInterruptState === 'on' || this.spriteInterruptState === 'stop') {
+      if (this.display.consumeSpriteCollisionLatch() && !this.inSpriteHandler) {
         this.spriteInterruptPending = true;
       }
     }
@@ -3341,6 +3413,12 @@ export class BasicInterpreter {
         }
         continue;
       }
+      if (kw === 'MAX FILES' || kw === 'MAXFILES') {
+        if (nextCh === '=' || nextCh === ' ' || nextCh === '\t') {
+          if (rest.startsWith('=')) return { kw, rest };
+        }
+        continue;
+      }
       if (kw === 'GET TIME' || kw === 'GET DATE') {
         if (nextCh !== '=') {
           return { kw, rest };
@@ -3380,8 +3458,31 @@ export class BasicInterpreter {
         }
         continue;
       }
-      if (kw === 'CLS' || kw === 'BEEP' || kw === 'END' || kw === 'STOP' || kw === 'ANK') {
+      if (kw === 'CLS' || kw === 'BEEP' || kw === 'END' || kw === 'ANK') {
         if (!nextCh || nextCh === ' ' || nextCh === '\t' || nextCh === "'") {
+          return { kw, rest };
+        }
+        continue;
+      }
+      if (kw === 'STOP') {
+        if (
+          !nextCh ||
+          nextCh === ' ' ||
+          nextCh === '\t' ||
+          nextCh === "'" ||
+          (!isPlainAssign && /^(?:ON|OFF|STOP)(?:\s|$|')/i.test(rest))
+        ) {
+          return { kw, rest };
+        }
+        continue;
+      }
+      if (kw === 'FIELD' || kw === 'GET' || kw === 'PUT') {
+        if (
+          nextCh === '#' ||
+          nextCh === ' ' ||
+          nextCh === '\t' ||
+          (!isPlainAssign && nextCh !== '=' && nextCh !== '(')
+        ) {
           return { kw, rest };
         }
         continue;
@@ -3424,7 +3525,7 @@ export class BasicInterpreter {
         }
         continue;
       }
-      if (kw === 'LET') {
+      if (kw === 'LET' || kw === 'LSET' || kw === 'RSET') {
         if (nextCh === ' ' || nextCh === '\t') {
           return { kw, rest };
         }
@@ -3495,6 +3596,27 @@ export class BasicInterpreter {
         case 'ANK':
           this.setKanjiMode(null);
           return false;
+        case 'MAX FILES':
+        case 'MAXFILES': {
+          const valExpr = rest.replace(/^=\s*/, '').trim();
+          const n = valExpr ? Math.max(0, Math.min(15, Math.floor(this.evalNum(valExpr)))) : 0;
+          this.ram[0xf85f] = n & 0xff; // MAXFIL (&HF85F)
+          if (n === 0) {
+            // MSX Disk-BASIC MAXFILES=0 frees FCB buffers and restores HIMEM/MEMSIZ/FRETOP/FILTAB to &HF380
+            this.ram[0xfc4a] = 0x80;
+            this.ram[0xfc4b] = 0xf3;
+            this.ram[0xf672] = 0x80;
+            this.ram[0xf673] = 0xf3;
+            this.ram[0xf69b] = 0x80;
+            this.ram[0xf69c] = 0xf3;
+            this.ram[0xf860] = 0x80; // FILTAB (&HF860..&HF861)
+            this.ram[0xf861] = 0xf3;
+          }
+          this.debugLog.info('DISK', `MAXFILES=${n} を設定`, {
+            dedupeKey: `maxfiles|${n}`,
+          });
+          return false;
+        }
         case 'DEF USR':
         case 'DEFUSR':
           this.execDefUsr(rest);
@@ -3762,6 +3884,21 @@ export class BasicInterpreter {
         case 'CLOSE':
           this.execClose(rest);
           return false;
+        case 'FIELD':
+          this.execField(rest);
+          return false;
+        case 'GET':
+          this.execGetFile(rest);
+          return false;
+        case 'PUT':
+          this.execPutFile(rest);
+          return false;
+        case 'LSET':
+          this.execFieldSet(rest, false);
+          return false;
+        case 'RSET':
+          this.execFieldSet(rest, true);
+          return false;
         case 'BLOAD':
           return this.execBload(rest);
         case 'BSAVE':
@@ -4014,18 +4151,23 @@ export class BasicInterpreter {
     return this.strLetters.has(first);
   }
 
+  private msxCint(n: number): number {
+    if (!Number.isFinite(n)) return 0;
+    return n >= 0 ? Math.floor(n + 0.5) : Math.ceil(n - 0.5);
+  }
+
   private coerceForVar(varName: string, val: BasicVal): BasicVal {
     if (this.isStringVarName(varName)) return String(val);
     const num = typeof val === 'number' ? val : this.parseBasicNumber(val);
     if (varName.endsWith('%')) {
-      return Math.trunc(num);
+      return this.msxCint(num);
     }
     if (varName.endsWith('!') || varName.endsWith('#')) {
       return num;
     }
     const first = varName[0]?.toUpperCase() ?? '';
     if (this.intLetters.has(first)) {
-      return Math.trunc(num);
+      return this.msxCint(num);
     }
     return num;
   }
@@ -4564,6 +4706,12 @@ export class BasicInterpreter {
         pc: addr,
       });
       this.runZ80Routine(addr, 0, 'CALL', 'stmt');
+      if (this.pendingNewsttRunRam && this.runPendingNewsttRunRam()) {
+        return true;
+      }
+      if (this.pendingNewsttCommand && this.runPendingNewsttCommand()) {
+        return true;
+      }
       return false;
     }
 
@@ -4821,6 +4969,10 @@ export class BasicInterpreter {
     this.ram[0xf673] = 0xf3;
     this.ram[0xf674] = 0x80;
     this.ram[0xf675] = 0xf1;
+    this.ram[0xf69b] = 0x80;
+    this.ram[0xf69c] = 0xf3;
+    this.ram[0xf860] = 0x80; // FILTAB (&HF860..&HF861)
+    this.ram[0xf861] = 0xf3;
     // Reset PPI & slot state: Page 3/2 = Slot 3 (RAM), Page 1/0 = Slot 0 (Main/BASIC ROM)
     this.primarySlotReg = 0xf0;
     this.secondarySlotRegs.fill(0x00);
@@ -5161,34 +5313,40 @@ export class BasicInterpreter {
     const ie0Enabled = (this.display.getVdp(1) & 0x20) !== 0;
     const ie1Enabled = (this.display.getVdp(0) & 0x10) !== 0;
 
+    const deliverCustomIsrFrame = (entryAddr: number): void => {
+      if ((this.display.getVdp(0) & 0x10) !== 0) {
+        for (let hCount = 0; hCount < 4; hCount++) {
+          const prevR19 = this.display.getVdp(19);
+          this.runCustomIsr(entryAddr, false, true);
+          if ((this.display.getVdp(0) & 0x10) === 0) break;
+          const nextR19 = this.display.getVdp(19);
+          if (nextR19 <= prevR19 || nextR19 >= 212) break;
+        }
+      }
+      if ((this.display.getVdp(1) & 0x20) !== 0) {
+        this.runCustomIsr(entryAddr, true, false);
+      }
+      if (this.activeZ80Task) {
+        this.display.rearmS2Vr();
+      }
+    };
+
     // Support Z80 IM 2 custom interrupt vector or Page 0 RAM (&H0038) custom ISR
     if (this.z80.im === 2) {
       const vecTableAddr = ((this.z80.i & 0xff) << 8) | 0xff;
       const isrAddr = this.z80.read16(vecTableAddr);
       if (isrAddr !== 0x0000 && (isrAddr >= 0x4000 || (this.primarySlotReg & 0x03) !== 0)) {
-        if (ie1Enabled) {
-          this.runCustomIsr(isrAddr, false, true);
-        }
-        if (ie0Enabled) {
-          this.runCustomIsr(isrAddr, true, false);
-        }
-        if (this.activeZ80Task) {
-          this.display.rearmS2Vr();
-        }
+        deliverCustomIsrFrame(isrAddr);
         return;
       }
-    } else if ((this.primarySlotReg & 0x03) === 3 && !this.comProgramRunning) {
+    } else if ((this.primarySlotReg & 0x03) === 3) {
       const op38 = this.readMapperSegment(this.mapperRegs[0], 0x0038);
-      if (op38 !== 0x00 && op38 !== 0xc9 && op38 !== 0xfb) {
-        if (ie1Enabled) {
-          this.runCustomIsr(0x0038, false, true);
-        }
-        if (ie0Enabled) {
-          this.runCustomIsr(0x0038, true, false);
-        }
-        if (this.activeZ80Task) {
-          this.display.rearmS2Vr();
-        }
+      const lo38 = this.readMapperSegment(this.mapperRegs[0], 0x0039);
+      const hi38 = this.readMapperSegment(this.mapperRegs[0], 0x003a);
+      const isDosDefaultStub38 =
+        this.comProgramRunning && op38 === 0xc3 && lo38 === 0x38 && hi38 === 0x00;
+      if (!isDosDefaultStub38 && op38 !== 0x00 && op38 !== 0xc9 && op38 !== 0xfb) {
+        deliverCustomIsrFrame(0x0038);
         return;
       }
     }
@@ -5816,16 +5974,26 @@ export class BasicInterpreter {
   ): BasicVal {
     const postSlotReg = this.primarySlotReg & 0xff;
     const postBanks = this.megaRom ? this.megaRom.getBanks() : null;
+    const wantShortExitDiag =
+      !this.pendingRomPostBoot && totalSteps > 0 && totalSteps <= 256;
     const preResetTrace =
-      this.pendingRomPostBoot && !this.pendingRomPostBoot.initReturned
+      (this.pendingRomPostBoot && !this.pendingRomPostBoot.initReturned) || wantShortExitDiag
         ? this.z80
-            .getRecentTrace(5)
+            .getRecentTrace(wantShortExitDiag ? 24 : 5)
             .map(
               (t) =>
                 `${hex16(t.pc)}[${t.bytes.map((b) => b.toString(16).toUpperCase().padStart(2, '0')).join(' ')}]`
             )
             .join(' -> ')
         : '';
+    let shortEntryBytes = '';
+    if (wantShortExitDiag && totalSteps <= 64) {
+      const bytes: string[] = [];
+      for (let i = 0; i < 32; i++) {
+        bytes.push(this.z80.read8((addr + i) & 0xffff).toString(16).toUpperCase().padStart(2, '0'));
+      }
+      shortEntryBytes = ` | CODE=${bytes.join(' ')}`;
+    }
     this.flushVramWriteSummary();
     this.flushBdosConsoleLog();
     if (this.bdosCallStats.size > 0) {
@@ -5881,7 +6049,25 @@ export class BasicInterpreter {
       this.pendingRomPostBoot.initReturned = true;
       const hookSummary = this.describeInstalledRomHooks();
       const bankSummary = postBanks ? ` BANKS=[${postBanks.join(',')}]` : '';
-      romDiagSuffix = ` | &HA8=${hex8(postSlotReg)}${bankSummary} DE=${hex16(this.z80.de)} BC=${hex16(this.z80.bc)} SP=${hex16(this.z80.sp)} HOOKS=${hookSummary}${preResetTrace ? ` | trace: ${preResetTrace}` : ''}`;
+      const himemNow = this.ram[0xfc4a] | (this.ram[0xfc4b] << 8);
+      romDiagSuffix = ` | &HA8=${hex8(postSlotReg)}${bankSummary} DE=${hex16(this.z80.de)} BC=${hex16(this.z80.bc)} SP=${hex16(this.z80.sp)} HIMEM=${hex16(himemNow)} HOOKS=${hookSummary}${preResetTrace ? ` | trace: ${preResetTrace}` : ''}`;
+    } else if (this.pendingRomPostBoot) {
+      const hookSummary = this.describeInstalledRomHooks();
+      const himemNow = this.ram[0xfc4a] | (this.ram[0xfc4b] << 8);
+      const stktopNow = this.ram[0xf674] | (this.ram[0xf675] << 8);
+      romDiagSuffix = ` | SP=${hex16(this.z80.sp)} HIMEM=${hex16(himemNow)} STKTOP=${hex16(stktopNow)} HOOKS=${hookSummary}`;
+    } else if (wantShortExitDiag) {
+      const p1Head = Array.from(this.page1Ram.subarray(0, 4))
+        .map((b) => b.toString(16).toUpperCase().padStart(2, '0'))
+        .join(' ');
+      const p1At10 = Array.from(this.page1Ram.subarray(0x10, 0x14))
+        .map((b) => b.toString(16).toUpperCase().padStart(2, '0'))
+        .join(' ');
+      const mapStr = `${this.mapperRegs[0]},${this.mapperRegs[1]},${this.mapperRegs[2]},${this.mapperRegs[3]}`;
+      const usr0Now = this.ram[0xf39a] | (this.ram[0xf39b] << 8);
+      const enasltSuffix =
+        this.recentEnasltLog.length > 0 ? ` ENASLT=[${this.recentEnasltLog.join('; ')}]` : '';
+      romDiagSuffix = ` | &HA8=${hex8(postSlotReg)} MAP=[${mapStr}] DE=${hex16(this.z80.de)} BC=${hex16(this.z80.bc)} SP=${hex16(this.z80.sp)} F=${hex8(this.z80.f)} RAMAD1=${hex8(this.ram[0xf342])} EXPTBL=${hex8(this.ram[0xfcc1])} USR0=${hex16(usr0Now)}${enasltSuffix} P1[00:${p1Head} 10:${p1At10}]${preResetTrace ? ` | trace: ${preResetTrace}` : ''}${shortEntryBytes}`;
     }
 
     if (halted) {
@@ -5924,6 +6110,7 @@ export class BasicInterpreter {
     }
   ): BasicVal {
     this.interSlotReturnStack = [];
+    this.recentEnasltLog = [];
     this.syncSystemWorkAreaToRam();
     const arg16 = Math.trunc(argNum) & 0xffff;
 
@@ -6402,9 +6589,9 @@ export class BasicInterpreter {
       romSlotReg,
       initReturned: false,
       pendingHooks: [
-        { name: 'H.STKE', addr: 0xfeda },
-        { name: 'H.CLEA', addr: 0xfed0 },
         { name: 'H.RUNC', addr: 0xfecb },
+        { name: 'H.CLEA', addr: 0xfed0 },
+        { name: 'H.STKE', addr: 0xfeda },
         { name: 'H.LOPD', addr: 0xfed5 },
         { name: 'H.MAIN', addr: 0xff0c },
         { name: 'H.DIRD', addr: 0xff11 },
@@ -6647,11 +6834,45 @@ export class BasicInterpreter {
   }
 
   /**
+   * Synchronizes BASIC memory boundaries (MEMSIZ &HF672, FRETOP &HF69B, STKTOP &HF674)
+   * with HIMEM (&HFC4A) after cartridge INIT / H.RUNC lowers HIMEM, mirroring MSX-BASIC
+   * cold-boot setup so subsequent hooks (H.RUNC / H.CLEA / H.STKE) receive a valid stack
+   * strictly below HIMEM rather than colliding with newly allocated Disk-ROM buffers.
+   */
+  private syncBasicMemoryBoundsFromHimem(): void {
+    const himem = (this.ram[0xfc4a] | (this.ram[0xfc4b] << 8)) & 0xffff;
+    if (himem < 0x8400 || himem > 0xf380) return;
+
+    const memsiz = (this.ram[0xf672] | (this.ram[0xf673] << 8)) & 0xffff;
+    if (memsiz > himem || memsiz < 0x8000) {
+      this.ram[0xf672] = himem & 0xff;
+      this.ram[0xf673] = (himem >> 8) & 0xff;
+    }
+
+    const fretop = (this.ram[0xf69b] | (this.ram[0xf69c] << 8)) & 0xffff;
+    if (fretop > himem || fretop < 0x8000) {
+      this.ram[0xf69b] = himem & 0xff;
+      this.ram[0xf69c] = (himem >> 8) & 0xff;
+    }
+
+    // MSX Disk-ROM H.RUNC allocates FILTAB (default MAXFIL=1 -> 2 x 265B = &H0212 bytes)
+    // immediately below HIMEM while shifting STKTOP/SP down by the same HIMEM delta.
+    // Keep STKTOP at least &H0380 bytes below HIMEM (covering FILTAB + 200B string space +
+    // call-stack margin) so FCB initialization never collides with active return addresses.
+    const stkTop = (this.ram[0xf674] | (this.ram[0xf675] << 8)) & 0xffff;
+    if (stkTop > himem - 0x0300 || stkTop < 0x8400) {
+      const nextStkTop = Math.max(0x8400, himem - 0x0380) & 0xffff;
+      this.ram[0xf674] = nextStkTop & 0xff;
+      this.ram[0xf675] = (nextStkTop >> 8) & 0xff;
+    }
+  }
+
+  /**
    * Executes the authentic MSX BIOS post-INIT boot chain after a cartridge ROM's
-   * INIT routine returns via RET: invokes any installed startup hooks (H.STKE,
-   * H.CLEA, H.RUNC, H.LOPD, H.MAIN, H.DIRD, H.OKNO, H.PINL, H.INLI), then falls
-   * back to ROM TEXT BASIC if present.
-   * Returns true if a hook yielded/took over or a ROM BASIC program was started.
+   * INIT routine returns via RET: invokes any installed startup hooks (H.RUNC,
+   * H.CLEA, H.STKE, H.LOPD, H.MAIN, H.DIRD, H.OKNO, H.PINL, H.INLI), then falls
+   * back to embedded ROM-disk AUTOEXEC.BAS, TXTTAB RAM BASIC, or ROM TEXT BASIC if present.
+   * Returns true if a hook yielded/took over or a BASIC program was started.
    */
   private continueRomPostBoot(allowYieldThrow: boolean): boolean {
     const info = this.pendingRomPostBoot;
@@ -6662,10 +6883,12 @@ export class BasicInterpreter {
       const op = this.ram[hook.addr];
       if (op === 0xc9 || op === 0x00) continue;
 
+      this.syncBasicMemoryBoundsFromHimem();
+
       const hookBytes = Array.from(this.ram.subarray(hook.addr, hook.addr + 5))
         .map((b) => b.toString(16).toUpperCase().padStart(2, '0'))
         .join(' ');
-      // Standard MSX BIOS invokes H.STKE/startup hooks with Page 0/1 = Slot 0, Page 2/3 = Slot 3 RAM.
+      // Standard MSX BIOS invokes startup hooks with Page 0/1 = Slot 0, Page 2/3 = Slot 3 RAM.
       // If a cartridge wrote a direct JP/CALL into Page 1 (0x4000..0x7FFF) or Page 2 ROM without RST 30h,
       // keep the corresponding cartridge page mapped to Slot 2.
       let hookSlotReg = 0xf0;
@@ -6683,12 +6906,14 @@ export class BasicInterpreter {
         }
       }
       this.primarySlotReg = hookSlotReg;
+      const himemNow = (this.ram[0xfc4a] | (this.ram[0xfc4b] << 8)) & 0xffff;
+      const stktopNow = (this.ram[0xf674] | (this.ram[0xf675] << 8)) & 0xffff;
       this.debugLog.info(
         'Z80',
         `${info.romLabel} INIT 復帰後に ${hook.name} (${hex16(hook.addr)}) を実行`,
         {
           pc: hook.addr,
-          detail: `HOOK=[${hookBytes}] / &HA8=${hex8(hookSlotReg)}`,
+          detail: `HOOK=[${hookBytes}] / &HA8=${hex8(hookSlotReg)} / HIMEM=${hex16(himemNow)} STKTOP=${hex16(stktopNow)}`,
         }
       );
 
@@ -6715,6 +6940,24 @@ export class BasicInterpreter {
 
     this.pendingRomPostBoot = null;
     this.ensureRomDiskMounted();
+    if (this.getRomDiskFile('AUTOEXEC.BAS')) {
+      this.debugLog.info(
+        'DISK',
+        `${info.romLabel} 内蔵ディスクの AUTOEXEC.BAS を自動起動`
+      );
+      if (this.loadChainedBasicProgram('AUTOEXEC.BAS', true, { cmdLabel: 'AUTOEXEC' })) {
+        return true;
+      }
+    }
+    const txttab = (this.ram[0xf676] | (this.ram[0xf677] << 8)) & 0xffff;
+    if (
+      txttab >= 0x8000 &&
+      txttab < 0xf000 &&
+      (this.ram[txttab] | (this.ram[(txttab + 1) & 0xffff] << 8)) !== 0 &&
+      this.runBasicProgramFromTxttab(null, `${info.romLabel} post-boot`)
+    ) {
+      return true;
+    }
     if (info.textAddr >= 0x4010 && info.textAddr < 0xc000) {
       return this.runRomBasicText(info.textAddr, info.romLabel);
     }
@@ -6907,7 +7150,13 @@ export class BasicInterpreter {
         );
 
         if (autoRun) {
-          if (this.program.length <= 1) {
+          const isStandaloneStub =
+            this.program.length <= 1 ||
+            (this.pcLine === this.program.length - 1 &&
+              this.program
+                .slice(0, this.pcLine)
+                .every((l) => /^\s*(?:REM\b|')/i.test(l.rawText)));
+          if (isStandaloneStub) {
             this.ram[0x8000] = 0x00;
             this.ram[0x8001] = 0x00;
             this.ram[0x8002] = 0x00;
@@ -7274,6 +7523,12 @@ export class BasicInterpreter {
 
     if (autoRun) {
       this.runZ80Routine(execAddr, 0, `BLOAD "${binFile.name}"`, 'stmt');
+      if (this.pendingNewsttRunRam && this.runPendingNewsttRunRam()) {
+        return true;
+      }
+      if (this.pendingNewsttCommand && this.runPendingNewsttCommand()) {
+        return true;
+      }
     }
     return false;
   }
@@ -7848,7 +8103,13 @@ export class BasicInterpreter {
   private writeMapperSegment(seg: number, offset: number, val: number): void {
     const s = seg & BasicInterpreter.MAPPER_SEG_MASK;
     if (s === 0) {
-      this.ram[0xc000 + offset] = val;
+      const ramAddr = 0xc000 + offset;
+      this.ram[ramAddr] = val;
+      if (ramAddr >= 0xf39a && ramAddr <= 0xf3ad) {
+        const idx = (ramAddr - 0xf39a) >> 1;
+        this.defUsrAddrs[idx] =
+          this.ram[0xf39a + idx * 2] | (this.ram[0xf39a + idx * 2 + 1] << 8);
+      }
       return;
     }
     if (s === 1) {
@@ -8087,16 +8348,48 @@ export class BasicInterpreter {
       }
     }
     this.writeMapperSegment(this.mapperRegs[3], a - 0xc000, v);
-    // Keep BASIC TIME / JIFFY (&HFC9E..&HFC9F) in sync when Z80 machine code resets or writes JIFFY
+    if ((this.mapperRegs[3] & BasicInterpreter.MAPPER_SEG_MASK) !== 0) {
+      return;
+    }
+    // Keep MSX system work area state in sync with Z80 RAM writes so syncSystemWorkAreaToRam()
+    // never clobbers values written by loaders/runtimes (e.g. MSX-BACON storing its Page 1 slot ID in &HF3D3 MLTCOL).
     if (a === 0xfc9e) {
       this.timeTicks = (this.timeTicks & 0xff00) | v;
     } else if (a === 0xfc9f) {
       this.timeTicks = (this.timeTicks & 0x00ff) | (v << 8);
+    } else if (a >= 0xf39a && a <= 0xf3ad) {
+      const idx = (a - 0xf39a) >> 1;
+      this.defUsrAddrs[idx] = this.ram[0xf39a + idx * 2] | (this.ram[0xf39a + idx * 2 + 1] << 8);
+    } else if (a === 0xf3ae) {
+      this.display.linl40 = v;
+    } else if (a === 0xf3af) {
+      this.display.linl32 = v;
+    } else if (a === 0xf3b0) {
+      this.display.textCols = v;
+    } else if (a === 0xf3b1) {
+      this.display.crtcnt = v;
+    } else if (a >= 0xf3b3 && a <= 0xf3da) {
+      const idx = (a - 0xf3b3) >> 1;
+      const baseAddr = this.ram[0xf3b3 + idx * 2] | (this.ram[0xf3b3 + idx * 2 + 1] << 8);
+      this.display.setBase(idx, baseAddr);
+    } else if (a === 0xf3e9) {
+      this.display.fgColor = v;
+    } else if (a === 0xf3ea) {
+      this.display.bgColor = v;
+    } else if (a === 0xf3eb) {
+      this.display.bdColor = v;
+    } else if (a === 0xf922 || a === 0xf923) {
+      const nambas = this.ram[0xf922] | (this.ram[0xf923] << 8);
+      this.display.setPrintNameTableBase(nambas);
+    } else if (a === 0xfaf5) {
+      this.display.displayPage = v;
     } else if (a === 0xfaf6) {
       this.vramDiagAcpageMask |= 1 << (v & 0x07);
       if (this.display.screenMode >= 5) {
         this.display.setPage(undefined, v & 0x03, true);
       }
+    } else if (a === 0xfb02) {
+      this.display.setLogOpCode(v);
     } else if (a === 0xf3f8 || a === 0xf3f9 || a === 0xf3fa || a === 0xf3fb) {
       // Mirror Z80 KILBUF idioms (e.g. LD HL,(#F3F8) / LD (#F3FA),HL) into inkeyQueue
       const putPtr = this.ram[0xf3f8] | (this.ram[0xf3f9] << 8);
@@ -8119,6 +8412,10 @@ export class BasicInterpreter {
       case 0x99:
         this.syncZ80RasterScanline();
         return this.display.readVdpStatus();
+      case 0xa0:
+      case 0xa1:
+        // PSG address/data write-only ports return 0xFF on real MSX hardware
+        return 0xff;
       case 0xa2:
         if (this.psgRegLatch === 14) {
           return this.readPsgJoypadPort();
@@ -8137,7 +8434,9 @@ export class BasicInterpreter {
         // 8255 PPI Control Register (write-only on hardware)
         return 0xff;
       case 0xb0:
-        // Unused on standard MSX; return 0xFF cleanly
+      case 0xc0:
+      case 0xc1:
+        // Unused / optional MSX-AUDIO (Y8950) ports return 0xFF when absent
         return 0xff;
       case 0xd8:
       case 0xda:
@@ -8380,7 +8679,9 @@ export class BasicInterpreter {
         }
         break;
       case 0xb0:
-        // Unused on standard MSX (e.g. non-MSX display/control port); ignore cleanly
+      case 0xc0:
+      case 0xc1:
+        // Unused / optional MSX-AUDIO (Y8950) ports; ignore cleanly when absent
         break;
       case 0xd8:
         // MSX Kanji ROM (JIS Level 1) address low: bits 5..0 -> A10..A5, resets A4..A0 to 0
@@ -8474,7 +8775,13 @@ export class BasicInterpreter {
       case 0x00e9: // SETT32
       case 0x00ed: // SETGRP
       case 0x00f1: // SETMLT
+      case 0x00f5: // CLRSPR
+      case 0x00f9: // CALPAT
+      case 0x00fd: // CALATR
+      case 0x0101: // GSPSIZ
+      case 0x0109: // NWRVRM
       case 0x010b: // KNJPRT
+      case 0x010d: // NRDVRM
       case 0x0111: // CHGCLR (MSX2 Sub-ROM)
       case 0x0115: // SETPAG (legacy alias)
       case 0x013d: // SETPAG (MSX2 Sub-ROM)
@@ -10144,7 +10451,8 @@ export class BasicInterpreter {
       this.comProgramRunning = false;
       return 'return_to_host';
     }
-    // MSX-DOS Page 0 inter-slot BIOS vectors (&H000C..&H0038) remain callable even with Page 0 mapped to RAM
+    // MSX-DOS Page 0 inter-slot BIOS vectors (&H000C..&H0038) remain callable even with Page 0 mapped to RAM.
+    // For &H0038 (KEYINT), only intercept when the default JP &H0038 stub is still intact so custom .COM ISRs execute.
     if (
       this.comProgramRunning &&
       (a16 === 0x000c ||
@@ -10152,7 +10460,10 @@ export class BasicInterpreter {
         a16 === 0x001c ||
         a16 === 0x0024 ||
         a16 === 0x0030 ||
-        a16 === 0x0038)
+        (a16 === 0x0038 &&
+          this.readMapperSegment(this.mapperRegs[0], 0x0038) === 0xc3 &&
+          this.readMapperSegment(this.mapperRegs[0], 0x0039) === 0x38 &&
+          this.readMapperSegment(this.mapperRegs[0], 0x003a) === 0x00))
     ) {
       const biosRes = this.handleBiosCall(a16, cpu);
       if (biosRes === 'wait') return 'wait';
@@ -11440,6 +11751,14 @@ export class BasicInterpreter {
           this.ram[sltAddr] = nextSub;
           this.secondarySlotRegs[primary] = nextSub;
         }
+        // Authentic MSX BIOS ENASLT leaves interrupts disabled (DI)
+        cpu.iff1 = false;
+        cpu.iff2 = false;
+        if (this.recentEnasltLog.length < 8) {
+          this.recentEnasltLog.push(
+            `A=${hex8(cpu.a)},H=${hex8(cpu.h)}->&HA8=${hex8(this.primarySlotReg)}`
+          );
+        }
         return true;
       }
       case 0x0028: { // GETYPR (RST 28H): inspect VALTYP (&HF663) and set MSX BASIC type flags
@@ -11968,6 +12287,8 @@ export class BasicInterpreter {
       case 0x00de: // GTPDL
         cpu.a = 128;
         return true;
+      case 0x00f3: // STMOTR: cassette motor control (no-op)
+        return true;
       case 0x00f6: { // LFTQ: A = queue no -> HL = free bytes, Z if 0
         const free = this.getQueueFreeBytes(cpu.a);
         cpu.hl = free & 0xffff;
@@ -12006,6 +12327,18 @@ export class BasicInterpreter {
         cpu.a = 0x02; // Not ready
         return true;
       }
+      case 0x014a: { // ISFLIO: test if device I/O is active -> A = 0, Z = 1 (not active)
+        const op = this.ram[0xfedf];
+        if (op !== 0xc9 && op !== 0x00) {
+          cpu.push16(0xfedf);
+          return true;
+        }
+        cpu.a = 0;
+        cpu.f = (cpu.f & ~(FLAG_C | FLAG_S)) | FLAG_Z;
+        return true;
+      }
+      case 0x014d: // OUTDLP: printer output (no-op)
+        return true;
       case 0x0156: // KILBUF: clear keyboard buffer
         this.inkeyQueue = [];
         this.syncKeyBufToRam();
@@ -12039,9 +12372,350 @@ export class BasicInterpreter {
         // Undocumented Page-0 ROM call (not in official MSX BIOS &H0000..&H01B5; also used by PC-6001 ROMs):
         // return cleanly to caller preserving registers and stack.
         return true;
+      case 0x268c: // DECSUB: DAC = DAC - ARG (MSX1 Main ROM MATH-PACK)
+      case 0x269a: // DECADD: DAC = DAC + ARG
+      case 0x27e6: // DECMUL: DAC = DAC * ARG
+      case 0x289f: { // DECDIV: DAC = DAC / ARG
+        const vt = this.ram[0xf663] & 0xff;
+        const byteLen: 4 | 8 = vt === 4 ? 4 : 8;
+        const argVal = this.readMsxFloat(0xf847, byteLen);
+        const dacVal = this.readMsxFloat(0xf7f6, byteLen);
+        let result = 0;
+        if (a16 === 0x268c) result = dacVal - argVal;
+        else if (a16 === 0x269a) result = dacVal + argVal;
+        else if (a16 === 0x27e6) result = dacVal * argVal;
+        else result = argVal === 0 ? 0 : dacVal / argVal;
+        this.writeMsxFloat(0xf7f6, result, byteLen);
+        this.ram[0xf663] = byteLen;
+        return true;
+      }
+      case 0x2c4d: { // MAF: Move DAC (&HF7F6..&HF7FD) to ARG (&HF847..&HF84E)
+        for (let i = 0; i < 8; i++) {
+          this.ram[0xf847 + i] = this.ram[0xf7f6 + i];
+        }
+        return true;
+      }
+      case 0x2f4d: { // ICOMP: Signed 16-bit integer compare HL vs DE -> A=-1/0/+1, flags C/Z/S
+        const sHL = (cpu.hl << 16) >> 16;
+        const sDE = (cpu.de << 16) >> 16;
+        cpu.f &= ~(FLAG_C | FLAG_Z | FLAG_S | FLAG_PV);
+        if (sHL < sDE) {
+          cpu.a = 0xff;
+          cpu.f |= FLAG_C | FLAG_S;
+        } else if (sHL === sDE) {
+          cpu.a = 0x00;
+          cpu.f |= FLAG_Z;
+        } else {
+          cpu.a = 0x01;
+        }
+        return true;
+      }
+      case 0x2f8a: { // FRCINT: Force DAC to 16-bit signed integer in DAC+2 (&HF7F8..&HF7F9), VALTYP=2
+        const vt = this.ram[0xf663] & 0xff;
+        if (vt === 2) {
+          cpu.f |= FLAG_C;
+          return true;
+        }
+        if (vt === 4 || vt === 8) {
+          const val = this.readMsxFloat(0xf7f6, vt === 4 ? 4 : 8);
+          const intVal = Math.max(-32768, Math.min(32767, Math.floor(val)));
+          const u16 = intVal & 0xffff;
+          this.ram[0xf7f8] = u16 & 0xff;
+          this.ram[0xf7f9] = (u16 >> 8) & 0xff;
+          this.ram[0xf663] = 2;
+          cpu.hl = u16;
+        }
+        cpu.f |= FLAG_C;
+        return true;
+      }
+      case 0x2fb2: { // FRCSNG: Force DAC to Single precision BCD (VALTYP=4)
+        const vt = this.ram[0xf663] & 0xff;
+        if (vt !== 4) {
+          const val = this.readDacNumber();
+          this.writeMsxFloat(0xf7f6, val, 4);
+          this.ram[0xf663] = 4;
+        }
+        return true;
+      }
+      case 0x303a: { // FRCDBL: Force DAC to Double precision BCD (VALTYP=8)
+        const vt = this.ram[0xf663] & 0xff;
+        if (vt !== 8) {
+          const val = this.readDacNumber();
+          this.writeMsxFloat(0xf7f6, val, 8);
+          this.ram[0xf663] = 8;
+        }
+        return true;
+      }
+      case 0x3193: { // IMULT: Signed 16-bit integer multiply DE * HL -> HL (and DAC)
+        const sDE = (cpu.de << 16) >> 16;
+        const sHL = (cpu.hl << 16) >> 16;
+        const prod = sDE * sHL;
+        cpu.hl = prod & 0xffff;
+        if (prod >= -32768 && prod <= 32767) {
+          this.ram[0xf7f8] = cpu.hl & 0xff;
+          this.ram[0xf7f9] = (cpu.hl >> 8) & 0xff;
+          this.ram[0xf663] = 2;
+        } else {
+          this.writeMsxFloat(0xf7f6, prod, 4);
+          this.ram[0xf663] = 4;
+        }
+        return true;
+      }
+      case 0x31e6: { // IDIV: Signed 16-bit integer divide DE \ HL -> HL=quotient, DE=remainder (and DAC)
+        const sDE = (cpu.de << 16) >> 16;
+        const sHL = (cpu.hl << 16) >> 16;
+        const quot = sHL === 0 ? 0 : Math.trunc(sDE / sHL);
+        const rem = sHL === 0 ? sDE : sDE - quot * sHL;
+        cpu.hl = quot & 0xffff;
+        cpu.de = rem & 0xffff;
+        this.ram[0xf7f8] = cpu.hl & 0xff;
+        this.ram[0xf7f9] = (cpu.hl >> 8) & 0xff;
+        this.ram[0xf663] = 2;
+        return true;
+      }
+      case 0x3299: { // FIN: Parse ASCII number at HL into DAC, set VALTYP, advance HL
+        this.execMsxFin(cpu);
+        return true;
+      }
+      case 0x3425: { // FOUT: Format DAC to NUL-terminated ASCII string at FBUFFR (&HF560) -> HL=&HF560
+        this.execMsxPufout(cpu, 0, 0, 0);
+        return true;
+      }
+      case 0x3426: { // PUFOUT: Format DAC with PRINT USING flags (A, B=intDigits, C=fracDigits) -> HL=&HF560
+        this.execMsxPufout(cpu, cpu.a & 0xff, cpu.b & 0xff, cpu.c & 0xff);
+        return true;
+      }
       default:
         return false;
     }
+  }
+
+  private readMsxFloat(baseAddr: number, byteLen: 4 | 8): number {
+    const b0 = this.ram[baseAddr & 0xffff] & 0xff;
+    if (b0 === 0) return 0;
+    const neg = (b0 & 0x80) !== 0;
+    const exp = (b0 & 0x7f) - 64;
+    let digits = '';
+    for (let i = 1; i < byteLen; i++) {
+      const b = this.ram[(baseAddr + i) & 0xffff] & 0xff;
+      const hi = (b >> 4) & 0x0f;
+      const lo = b & 0x0f;
+      digits += String(hi < 10 ? hi : 0) + String(lo < 10 ? lo : 0);
+    }
+    const mantissa = Number(`0.${digits}`);
+    const val = mantissa * Math.pow(10, exp);
+    return neg ? -val : val;
+  }
+
+  private writeMsxFloat(baseAddr: number, value: number, byteLen: 4 | 8): void {
+    const totalDigits = (byteLen - 1) * 2;
+    if (!Number.isFinite(value) || value === 0) {
+      for (let i = 0; i < byteLen; i++) {
+        this.ram[(baseAddr + i) & 0xffff] = 0;
+      }
+      return;
+    }
+    const neg = value < 0;
+    const absVal = Math.abs(value);
+    const sci = absVal.toExponential(totalDigits - 1);
+    const [mantStr, expStr] = sci.split('e');
+    const digitsStr = mantStr.replace('.', '').slice(0, totalDigits).padEnd(totalDigits, '0');
+    let exp10 = parseInt(expStr, 10) + 1;
+    if (exp10 < -63) {
+      for (let i = 0; i < byteLen; i++) {
+        this.ram[(baseAddr + i) & 0xffff] = 0;
+      }
+      return;
+    }
+    if (exp10 > 63) exp10 = 63;
+    this.ram[baseAddr & 0xffff] = ((neg ? 0x80 : 0x00) | ((exp10 + 64) & 0x7f)) & 0xff;
+    for (let i = 1; i < byteLen; i++) {
+      const dHi = digitsStr.charCodeAt((i - 1) * 2) - 48;
+      const dLo = digitsStr.charCodeAt((i - 1) * 2 + 1) - 48;
+      this.ram[(baseAddr + i) & 0xffff] = (((dHi & 0x0f) << 4) | (dLo & 0x0f)) & 0xff;
+    }
+  }
+
+  private readDacNumber(): number {
+    const vt = this.ram[0xf663] & 0xff;
+    if (vt === 2) {
+      const u16 = (this.ram[0xf7f8] & 0xff) | ((this.ram[0xf7f9] & 0xff) << 8);
+      return (u16 << 16) >> 16;
+    }
+    if (vt === 4) return this.readMsxFloat(0xf7f6, 4);
+    if (vt === 8) return this.readMsxFloat(0xf7f6, 8);
+    return 0;
+  }
+
+  private execMsxFin(cpu: Z80Cpu): void {
+    let ptr = cpu.hl & 0xffff;
+    const readChar = (p: number) => cpu.read8(p & 0xffff) & 0xff;
+    // Skip leading spaces
+    while (readChar(ptr) === 0x20) ptr = (ptr + 1) & 0xffff;
+
+    // Optional radix prefix &H, &O, &B
+    if (readChar(ptr) === 0x26) {
+      const prefix = String.fromCharCode(readChar(ptr + 1)).toUpperCase();
+      let radix = 0;
+      if (prefix === 'H') radix = 16;
+      else if (prefix === 'O') radix = 8;
+      else if (prefix === 'B') radix = 2;
+      if (radix > 0) {
+        ptr = (ptr + 2) & 0xffff;
+        let digits = '';
+        while (digits.length < 32) {
+          const ch = String.fromCharCode(readChar(ptr)).toUpperCase();
+          const ok =
+            (radix === 16 && /^[0-9A-F]$/.test(ch)) ||
+            (radix === 8 && /^[0-7]$/.test(ch)) ||
+            (radix === 2 && /^[01]$/.test(ch));
+          if (!ok) break;
+          digits += ch;
+          ptr = (ptr + 1) & 0xffff;
+        }
+        const parsed = digits ? parseInt(digits, radix) : 0;
+        const u16 = parsed & 0xffff;
+        this.ram[0xf7f8] = u16 & 0xff;
+        this.ram[0xf7f9] = (u16 >> 8) & 0xff;
+        this.ram[0xf663] = 2;
+        cpu.hl = ptr;
+        cpu.a = readChar(ptr);
+        return;
+      }
+    }
+
+    let numStr = '';
+    const first = readChar(ptr);
+    if (first === 0x2b || first === 0x2d) {
+      numStr += String.fromCharCode(first);
+      ptr = (ptr + 1) & 0xffff;
+    }
+    let hasDot = false;
+    let hasExp = false;
+    let forceDouble = false;
+    let digitCount = 0;
+    while (numStr.length < 40) {
+      const c = readChar(ptr);
+      if (c >= 0x30 && c <= 0x39) {
+        numStr += String.fromCharCode(c);
+        digitCount++;
+        ptr = (ptr + 1) & 0xffff;
+      } else if (c === 0x2e && !hasDot && !hasExp) {
+        hasDot = true;
+        numStr += '.';
+        ptr = (ptr + 1) & 0xffff;
+      } else if ((c === 0x45 || c === 0x65 || c === 0x44 || c === 0x64) && !hasExp && digitCount > 0) {
+        hasExp = true;
+        if (c === 0x44 || c === 0x64) forceDouble = true;
+        numStr += 'e';
+        ptr = (ptr + 1) & 0xffff;
+        const next = readChar(ptr);
+        if (next === 0x2b || next === 0x2d) {
+          numStr += String.fromCharCode(next);
+          ptr = (ptr + 1) & 0xffff;
+        }
+      } else {
+        break;
+      }
+    }
+
+    // Optional type suffix (%, !, #)
+    let forcedType = 0;
+    const suffix = readChar(ptr);
+    if (suffix === 0x25) {
+      forcedType = 2;
+      ptr = (ptr + 1) & 0xffff;
+    } else if (suffix === 0x21) {
+      forcedType = 4;
+      ptr = (ptr + 1) & 0xffff;
+    } else if (suffix === 0x23) {
+      forcedType = 8;
+      ptr = (ptr + 1) & 0xffff;
+    }
+
+    const val = digitCount > 0 ? Number(numStr) : 0;
+    const safeVal = Number.isFinite(val) ? val : 0;
+
+    if (
+      forcedType === 2 ||
+      (forcedType === 0 && !hasDot && !hasExp && Number.isInteger(safeVal) && safeVal >= -32768 && safeVal <= 32767)
+    ) {
+      const u16 = Math.trunc(safeVal) & 0xffff;
+      this.ram[0xf7f8] = u16 & 0xff;
+      this.ram[0xf7f9] = (u16 >> 8) & 0xff;
+      this.ram[0xf663] = 2;
+    } else if (forcedType === 8 || (forcedType === 0 && (forceDouble || digitCount > 6))) {
+      this.writeMsxFloat(0xf7f6, safeVal, 8);
+      this.ram[0xf663] = 8;
+    } else {
+      this.writeMsxFloat(0xf7f6, safeVal, 4);
+      this.ram[0xf663] = 4;
+    }
+
+    cpu.hl = ptr;
+    cpu.a = readChar(ptr);
+  }
+
+  private execMsxPufout(cpu: Z80Cpu, flags: number, intDigits: number, fracDigits: number): void {
+    const val = this.readDacNumber();
+    const vt = this.ram[0xf663] & 0xff;
+    let text: string;
+
+    if ((flags & 0x80) === 0) {
+      // Standard FOUT formatting
+      const neg = val < 0;
+      const absVal = Math.abs(val);
+      let body: string;
+      if (vt === 2 || Number.isInteger(absVal)) {
+        body = String(Math.round(absVal));
+      } else {
+        const sig = vt === 8 ? 14 : 6;
+        body = Number(absVal.toPrecision(sig)).toString().toUpperCase();
+      }
+      text = (neg ? '-' : ' ') + body;
+    } else {
+      // PRINT USING formatting (PUFOUT)
+      const neg = val < 0;
+      const absVal = Math.abs(val);
+      const hasComma = (flags & 0x40) !== 0;
+      const leadPlus = (flags & 0x20) !== 0;
+      const hasDollar = (flags & 0x10) !== 0;
+      const starFill = (flags & 0x08) !== 0;
+      const trailMinus = (flags & 0x04) !== 0;
+      const hasDot = (flags & 0x01) !== 0 || fracDigits > 0;
+
+      const fixed = absVal.toFixed(Math.min(14, fracDigits));
+      let [intPart, fracPart = ''] = fixed.split('.');
+      if (hasComma && intPart.length > 3) {
+        intPart = intPart.replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+      }
+      let prefix = '';
+      if (!trailMinus) {
+        if (neg) prefix += '-';
+        else if (leadPlus) prefix += '+';
+      }
+      if (hasDollar) prefix += '$';
+      const coreInt = prefix + intPart;
+      const padChar = starFill ? '*' : ' ';
+      let formattedInt: string;
+      if (intDigits > 0 && coreInt.length < intDigits) {
+        formattedInt = padChar.repeat(intDigits - coreInt.length) + coreInt;
+      } else if (intDigits > 0 && coreInt.length > intDigits) {
+        formattedInt = '%' + coreInt;
+      } else {
+        formattedInt = coreInt;
+      }
+      const suffix = trailMinus ? (neg ? '-' : ' ') : '';
+      text = formattedInt + (hasDot ? `.${fracPart}` : '') + suffix;
+    }
+
+    const bufAddr = 0xf560; // FBUFFR
+    const maxLen = Math.min(text.length, 38);
+    for (let i = 0; i < maxLen; i++) {
+      this.ram[(bufAddr + i) & 0xffff] = text.charCodeAt(i) & 0xff;
+    }
+    this.ram[(bufAddr + maxLen) & 0xffff] = 0x00;
+    cpu.hl = bufAddr;
   }
 
   private execSet(rest: string): void {
@@ -12330,6 +13004,9 @@ export class BasicInterpreter {
       this.ram[0xf3b3 + idx * 2] = a16 & 0xff;
       this.ram[0xf3b3 + idx * 2 + 1] = (a16 >> 8) & 0xff;
     }
+    this.debugLog.info('VDP', `BASE(${idx}) = ${hex16(val & 0xffff)}`, {
+      dedupeKey: `basic-base|${idx}|${val & 0xffff}`,
+    });
   }
 
   private execMidAssign(rest: string): void {
@@ -12446,6 +13123,7 @@ export class BasicInterpreter {
     let mode: 'INPUT' | 'OUTPUT' | 'APPEND' | 'RANDOM' = 'RANDOM';
     let fileNum = 1;
     let rawName = '';
+    let recordLen = 128;
 
     const asIdx = this.findTopLevelKeyword(rest, 'AS');
     if (asIdx >= 0) {
@@ -12455,6 +13133,18 @@ export class BasicInterpreter {
       const numPart = (lenIdx >= 0 ? afterAs.slice(0, lenIdx) : afterAs).trim();
       const fileNumStr = numPart.startsWith('#') ? numPart.slice(1).trim() : numPart;
       fileNum = Math.floor(this.evalNum(fileNumStr.split(',')[0]));
+
+      if (lenIdx >= 0) {
+        const lenPart = afterAs.slice(lenIdx + 3).trim();
+        const eqIdx = lenPart.indexOf('=');
+        const lenExpr = eqIdx >= 0 ? lenPart.slice(eqIdx + 1).trim() : lenPart;
+        if (lenExpr) {
+          const parsedLen = Math.floor(this.evalNum(lenExpr));
+          if (Number.isFinite(parsedLen) && parsedLen > 0) {
+            recordLen = parsedLen;
+          }
+        }
+      }
 
       let fileExpr = beforeAs;
       const forIdx = this.findTopLevelKeyword(beforeAs, 'FOR');
@@ -12478,6 +13168,12 @@ export class BasicInterpreter {
       const numRaw = args[1].trim();
       fileNum = Math.floor(this.evalNum(numRaw.startsWith('#') ? numRaw.slice(1).trim() : numRaw));
       rawName = String(this.evalExpr(args[2])).trim();
+      if (args.length >= 4 && args[3].trim()) {
+        const parsedLen = Math.floor(this.evalNum(args[3]));
+        if (Number.isFinite(parsedLen) && parsedLen > 0) {
+          recordLen = parsedLen;
+        }
+      }
     }
 
     const upperRaw = rawName.toUpperCase();
@@ -12513,6 +13209,43 @@ export class BasicInterpreter {
       if (lines.length > 0 && lines[lines.length - 1] === '') lines.pop();
       this.openFiles.set(fileNum, { filename: effectiveName, mode, lines, readIdx: lines.length, colIdx: 0 });
       this.debugLog.info('DISK', `OPEN #${fileNum} "${effectiveName}" (APPEND, ${lines.length}行)`);
+    } else if (mode === 'RANDOM') {
+      const diskFile = this.getDiskFile(resolvedRawName, ['.DAT', '.TXT', '.BAS']);
+      let rawBytes: Uint8Array;
+      if (diskFile) {
+        rawBytes = new Uint8Array(diskFile.bytes);
+      } else if (existing.length > 0) {
+        rawBytes = new Uint8Array(existing.length);
+        for (let i = 0; i < existing.length; i++) {
+          rawBytes[i] = existing.charCodeAt(i) & 0xff;
+        }
+      } else {
+        rawBytes = new Uint8Array(0);
+      }
+      const lines = existing ? existing.split('\n') : [];
+      if (lines.length > 0 && lines[lines.length - 1] === '') lines.pop();
+      const recordBuffer = new Uint8Array(recordLen);
+      recordBuffer.fill(0x20);
+      this.openFiles.set(fileNum, {
+        filename: diskFile?.name ?? effectiveName,
+        mode,
+        lines,
+        readIdx: 0,
+        colIdx: 0,
+        recordLen,
+        rawBytes,
+        recordBuffer,
+        fields: [],
+        currentRecord: 0,
+        dirty: false,
+      });
+      this.debugLog.info(
+        'DISK',
+        `OPEN #${fileNum} "${diskFile?.name ?? effectiveName}" (RANDOM, LEN=${recordLen}, ${rawBytes.length}B)`,
+        rawName.toUpperCase() !== (diskFile?.name ?? effectiveName)
+          ? { detail: `指定="${rawName}"` }
+          : undefined
+      );
     } else {
       const lines = existing ? existing.split('\n') : [];
       if (lines.length > 0 && lines[lines.length - 1] === '') lines.pop();
@@ -12529,6 +13262,242 @@ export class BasicInterpreter {
           `OPEN #${fileNum} "${effectiveName}" (${mode}, ${lines.length}行)`,
           rawName.toUpperCase() !== effectiveName ? { detail: `指定="${rawName}"` } : undefined
         );
+      }
+    }
+  }
+
+  private parseFieldSpec(spec: string): { widthExpr: string; varName: string } | null {
+    const trimmed = spec.trim();
+    if (!trimmed) return null;
+
+    // 1. Standard spaced form: "<widthExpr> AS <varName>"
+    const spaced = trimmed.match(/^([\s\S]+?)\s+AS\s+([A-Z][A-Z0-9]*\$?)$/i);
+    if (spaced) {
+      return { widthExpr: spaced[1].trim(), varName: spaced[2].toUpperCase() };
+    }
+
+    // 2. Space-omitted MSX BASIC form: e.g. "165ASRQ$", "(N+2)ASRF$", "2AS RQ$", "2 ASRQ$"
+    let depth = 0;
+    let inStr = false;
+    const upper = trimmed.toUpperCase();
+    for (let i = 1; i <= upper.length - 3; i++) {
+      const ch = upper[i];
+      if (ch === '"') {
+        inStr = !inStr;
+        continue;
+      }
+      if (inStr) continue;
+      if (ch === '(' || ch === '[') {
+        depth++;
+        continue;
+      }
+      if (ch === ')' || ch === ']') {
+        depth = Math.max(0, depth - 1);
+        continue;
+      }
+      if (depth === 0 && upper[i] === 'A' && upper[i + 1] === 'S') {
+        const before = upper[i - 1];
+        const rhs = trimmed.slice(i + 2).trim();
+        const validBefore = /[\d)\]\s]/.test(before);
+        const validRhs = /^[A-Z][A-Z0-9]*\$?$/i.test(rhs);
+        if (validBefore && validRhs) {
+          const lhs = trimmed.slice(0, i).trim();
+          if (lhs) {
+            return { widthExpr: lhs, varName: rhs.toUpperCase() };
+          }
+        }
+      }
+    }
+
+    // 3. Fallback: variable width followed immediately by AS and a $ variable (e.g. "NASRQ$")
+    const fallback = trimmed.match(/^([A-Z0-9_()+*/\-\s]+?)AS\s*([A-Z][A-Z0-9]*\$)$/i);
+    if (fallback && fallback[1].trim()) {
+      return { widthExpr: fallback[1].trim(), varName: fallback[2].toUpperCase() };
+    }
+    return null;
+  }
+
+  private syncFieldVarsFromBuffer(h: VirtualFileHandle): void {
+    if (!h.fields || h.fields.length === 0 || !h.recordBuffer) return;
+    const buf = h.recordBuffer;
+    for (const f of h.fields) {
+      let s = '';
+      for (let i = 0; i < f.length; i++) {
+        const idx = f.offset + i;
+        const b = idx < buf.length ? buf[idx] : 0x20;
+        s += String.fromCharCode(b & 0xff);
+      }
+      this.setVarValue(f.varName, s);
+    }
+  }
+
+  private execField(rest: string): void {
+    const args = this.splitTopLevelArgs(rest);
+    if (args.length < 2) {
+      throw new BasicRuntimeError('Syntax error', 'FIELD の引数が不足しています');
+    }
+    const numRaw = args[0].trim();
+    const fileNum = Math.floor(
+      this.evalNum(numRaw.startsWith('#') ? numRaw.slice(1).trim() : numRaw)
+    );
+    const h = this.openFiles.get(fileNum);
+    if (!h) {
+      throw new BasicRuntimeError('Bad file number', `ファイル番号 #${fileNum} は開かれていません`, 52);
+    }
+
+    const recLen = h.recordLen ?? 128;
+    if (!h.recordBuffer || h.recordBuffer.length !== recLen) {
+      h.recordBuffer = new Uint8Array(recLen);
+      h.recordBuffer.fill(0x20);
+    }
+    if (!h.fields) {
+      h.fields = [];
+    }
+
+    let offset = 0;
+    for (let i = 1; i < args.length; i++) {
+      const parsed = this.parseFieldSpec(args[i]);
+      if (!parsed) {
+        throw new BasicRuntimeError('Syntax error', `FIELD 構文エラー: ${args[i].trim()}`);
+      }
+      const width = Math.max(0, Math.floor(this.evalNum(parsed.widthExpr)));
+      const varName = this.canonicalVarName(parsed.varName);
+      // Replace any prior FIELD binding for the same variable, while keeping other aliased fields
+      const existingIdx = h.fields.findIndex((f) => f.varName === varName);
+      const def: FieldDef = { varName, offset, length: width };
+      if (existingIdx >= 0) {
+        h.fields[existingIdx] = def;
+      } else {
+        h.fields.push(def);
+      }
+      offset += width;
+    }
+
+    this.syncFieldVarsFromBuffer(h);
+  }
+
+  private execGetFile(rest: string): void {
+    const args = this.splitTopLevelArgs(rest);
+    if (args.length < 1 || !args[0].trim()) {
+      throw new BasicRuntimeError('Syntax error', 'GET にはファイル番号が必要です');
+    }
+    const numRaw = args[0].trim();
+    const fileNum = Math.floor(
+      this.evalNum(numRaw.startsWith('#') ? numRaw.slice(1).trim() : numRaw)
+    );
+    const h = this.openFiles.get(fileNum);
+    if (!h) {
+      throw new BasicRuntimeError('Bad file number', `ファイル番号 #${fileNum} は開かれていません`, 52);
+    }
+
+    const recLen = h.recordLen ?? 128;
+    if (!h.recordBuffer || h.recordBuffer.length !== recLen) {
+      h.recordBuffer = new Uint8Array(recLen);
+    }
+    if (!h.rawBytes) {
+      h.rawBytes = new Uint8Array(0);
+    }
+
+    let recordNum = (h.currentRecord ?? 0) + 1;
+    if (args.length >= 2 && args[1].trim()) {
+      recordNum = Math.max(1, Math.floor(this.evalNum(args[1])));
+    }
+
+    const byteOffset = (recordNum - 1) * recLen;
+    h.recordBuffer.fill(0x00);
+    if (byteOffset < h.rawBytes.length) {
+      const avail = Math.min(recLen, h.rawBytes.length - byteOffset);
+      h.recordBuffer.set(h.rawBytes.subarray(byteOffset, byteOffset + avail), 0);
+    }
+
+    h.currentRecord = recordNum;
+    h.readIdx = recordNum;
+    this.syncFieldVarsFromBuffer(h);
+  }
+
+  private execPutFile(rest: string): void {
+    const args = this.splitTopLevelArgs(rest);
+    if (args.length < 1 || !args[0].trim()) {
+      throw new BasicRuntimeError('Syntax error', 'PUT にはファイル番号が必要です');
+    }
+    const numRaw = args[0].trim();
+    const fileNum = Math.floor(
+      this.evalNum(numRaw.startsWith('#') ? numRaw.slice(1).trim() : numRaw)
+    );
+    const h = this.openFiles.get(fileNum);
+    if (!h) {
+      throw new BasicRuntimeError('Bad file number', `ファイル番号 #${fileNum} は開かれていません`, 52);
+    }
+
+    const recLen = h.recordLen ?? 128;
+    if (!h.recordBuffer || h.recordBuffer.length !== recLen) {
+      h.recordBuffer = new Uint8Array(recLen);
+      h.recordBuffer.fill(0x20);
+    }
+    if (!h.rawBytes) {
+      h.rawBytes = new Uint8Array(0);
+    }
+
+    let recordNum = (h.currentRecord ?? 0) + 1;
+    if (args.length >= 2 && args[1].trim()) {
+      recordNum = Math.max(1, Math.floor(this.evalNum(args[1])));
+    }
+
+    const byteOffset = (recordNum - 1) * recLen;
+    const needed = byteOffset + recLen;
+    if (needed > h.rawBytes.length) {
+      const grown = new Uint8Array(needed);
+      grown.set(h.rawBytes, 0);
+      h.rawBytes = grown;
+    }
+    h.rawBytes.set(h.recordBuffer, byteOffset);
+    h.dirty = true;
+    h.currentRecord = recordNum;
+    h.readIdx = recordNum;
+  }
+
+  private execFieldSet(rest: string, rightJustify: boolean): void {
+    const eqIdx = this.findTopLevelChar(rest, '=');
+    if (eqIdx < 0) {
+      throw new BasicRuntimeError('Syntax error', `${rightJustify ? 'RSET' : 'LSET'} 構文エラー`);
+    }
+    const rawLhs = rest.slice(0, eqIdx).trim();
+    const rhsExpr = rest.slice(eqIdx + 1).trim();
+    const varName = this.canonicalVarName(rawLhs);
+    const srcStr = String(this.evalExpr(rhsExpr));
+
+    let matchedField = false;
+    for (const h of this.openFiles.values()) {
+      if (!h.fields || !h.recordBuffer) continue;
+      const def = h.fields.find((f) => f.varName === varName);
+      if (!def) continue;
+      matchedField = true;
+      const len = def.length;
+      const padded =
+        srcStr.length >= len
+          ? srcStr.slice(0, len)
+          : rightJustify
+            ? ' '.repeat(len - srcStr.length) + srcStr
+            : srcStr + ' '.repeat(len - srcStr.length);
+      for (let i = 0; i < len && def.offset + i < h.recordBuffer.length; i++) {
+        h.recordBuffer[def.offset + i] = padded.charCodeAt(i) & 0xff;
+      }
+      this.syncFieldVarsFromBuffer(h);
+    }
+
+    if (!matchedField) {
+      const existing = String(this.vars.get(varName) ?? '');
+      const len = existing.length;
+      if (len === 0) {
+        this.setVarValue(varName, '');
+      } else {
+        const padded =
+          srcStr.length >= len
+            ? srcStr.slice(0, len)
+            : rightJustify
+              ? ' '.repeat(len - srcStr.length) + srcStr
+              : srcStr + ' '.repeat(len - srcStr.length);
+        this.setVarValue(varName, padded);
       }
     }
   }
@@ -13114,21 +14083,31 @@ export class BasicInterpreter {
   }
 
   private execClose(rest: string): void {
-    const syncClosedOutput = (filename: string, lines: string[]): void => {
-      const content = lines.join('\n');
-      this.virtualFiles.set(filename, content);
-      const bytes = new TextEncoder().encode(content.replace(/\n/g, '\r\n'));
-      const parsed = parseBinFile(filename, bytes);
-      this.binFiles.set(parsed.name, parsed);
-      this.callbacks.onBinFilesChanged?.();
+    const syncClosedOutput = (h: VirtualFileHandle): void => {
+      if (h.device) return;
+      if (h.mode === 'OUTPUT' || h.mode === 'APPEND') {
+        const content = h.lines.join('\n');
+        this.virtualFiles.set(h.filename, content);
+        const bytes = new TextEncoder().encode(content.replace(/\n/g, '\r\n'));
+        const parsed = parseBinFile(h.filename, bytes);
+        this.binFiles.set(parsed.name, parsed);
+        this.callbacks.onBinFilesChanged?.();
+      } else if (h.mode === 'RANDOM' && h.dirty && h.rawBytes) {
+        const parsed = parseBinFile(h.filename, h.rawBytes);
+        this.binFiles.set(parsed.name, parsed);
+        let text = '';
+        for (let i = 0; i < h.rawBytes.length; i++) {
+          text += String.fromCharCode(h.rawBytes[i] & 0xff);
+        }
+        this.virtualFiles.set(h.filename, text);
+        this.callbacks.onBinFilesChanged?.();
+      }
     };
 
     const trimmed = rest.trim();
     if (!trimmed) {
       for (const h of this.openFiles.values()) {
-        if (!h.device && (h.mode === 'OUTPUT' || h.mode === 'APPEND')) {
-          syncClosedOutput(h.filename, h.lines);
-        }
+        syncClosedOutput(h);
       }
       this.openFiles.clear();
       return;
@@ -13140,9 +14119,7 @@ export class BasicInterpreter {
       const fn = Math.floor(this.evalNum(numStr));
       const h = this.openFiles.get(fn);
       if (h) {
-        if (!h.device && (h.mode === 'OUTPUT' || h.mode === 'APPEND')) {
-          syncClosedOutput(h.filename, h.lines);
-        }
+        syncClosedOutput(h);
         this.openFiles.delete(fn);
       }
     }
@@ -14879,12 +15856,32 @@ export class BasicInterpreter {
     const peek = (): Token | undefined => tokens[pos];
     const consume = (): Token => tokens[pos++];
 
+    const parseImp = (): BasicVal => {
+      let left = parseEqv();
+      while (peek()?.type === 'ident' && peek()!.val.toUpperCase() === 'IMP') {
+        consume();
+        const right = parseEqv();
+        left = (~this.msxCint(Number(left))) | this.msxCint(Number(right));
+      }
+      return left;
+    };
+
+    const parseEqv = (): BasicVal => {
+      let left = parseXor();
+      while (peek()?.type === 'ident' && peek()!.val.toUpperCase() === 'EQV') {
+        consume();
+        const right = parseXor();
+        left = ~(this.msxCint(Number(left)) ^ this.msxCint(Number(right)));
+      }
+      return left;
+    };
+
     const parseXor = (): BasicVal => {
       let left = parseOr();
       while (peek()?.type === 'ident' && peek()!.val.toUpperCase() === 'XOR') {
         consume();
         const right = parseOr();
-        left = Math.trunc(Number(left)) ^ Math.trunc(Number(right));
+        left = this.msxCint(Number(left)) ^ this.msxCint(Number(right));
       }
       return left;
     };
@@ -14895,7 +15892,7 @@ export class BasicInterpreter {
         consume();
         const right = parseAnd();
         // MSX BASIC bitwise OR (works identically for -1/0 booleans and bitmasks)
-        left = Math.trunc(Number(left)) | Math.trunc(Number(right));
+        left = this.msxCint(Number(left)) | this.msxCint(Number(right));
       }
       return left;
     };
@@ -14906,7 +15903,7 @@ export class BasicInterpreter {
         consume();
         const right = parseNot();
         // MSX BASIC bitwise AND
-        left = Math.trunc(Number(left)) & Math.trunc(Number(right));
+        left = this.msxCint(Number(left)) & this.msxCint(Number(right));
       }
       return left;
     };
@@ -14915,7 +15912,7 @@ export class BasicInterpreter {
       if (peek()?.type === 'ident' && peek()!.val.toUpperCase() === 'NOT') {
         consume();
         const val = parseNot();
-        return ~Math.trunc(Number(val));
+        return ~this.msxCint(Number(val));
       }
       return parseCompare();
     };
@@ -14974,7 +15971,7 @@ export class BasicInterpreter {
       while (peek()?.type === 'ident' && peek()!.val.toUpperCase() === 'MOD') {
         consume();
         const right = parseIntDiv();
-        const r = Math.trunc(Number(right));
+        const r = this.msxCint(Number(right));
         if (r === 0) {
           if (this.onErrorLine > 0) {
             throw new BasicRuntimeError('Division by zero', '0で割ることはできません', 11);
@@ -14985,7 +15982,7 @@ export class BasicInterpreter {
           );
           left = 0;
         } else {
-          left = Math.trunc(Number(left)) % r;
+          left = this.msxCint(Number(left)) % r;
         }
       }
       return left;
@@ -14996,7 +15993,7 @@ export class BasicInterpreter {
       while (peek()?.type === 'op' && peek()!.val === '\\') {
         consume();
         const right = parseMulDiv();
-        const r = Math.trunc(Number(right));
+        const r = this.msxCint(Number(right));
         if (r === 0) {
           if (this.onErrorLine > 0) {
             throw new BasicRuntimeError('Division by zero', '0で割ることはできません', 11);
@@ -15007,7 +16004,7 @@ export class BasicInterpreter {
           );
           left = 0;
         } else {
-          left = Math.trunc(Math.trunc(Number(left)) / r);
+          left = Math.trunc(this.msxCint(Number(left)) / r);
         }
       }
       return left;
@@ -15079,7 +16076,7 @@ export class BasicInterpreter {
 
       if (tok.type === 'punct' && tok.val === '(') {
         consume();
-        const val = parseXor();
+        const val = parseImp();
         if (peek()?.type === 'punct' && peek()!.val === ')') consume();
         return val;
       }
@@ -15100,7 +16097,7 @@ export class BasicInterpreter {
           // Handle VARPTR(#fileNum)
           if (peek()?.type === 'punct' && peek()!.val === '#') {
             consume();
-            const fnum = Math.floor(Number(parseXor()) || 0);
+            const fnum = Math.floor(Number(parseImp()) || 0);
             if (peek()?.type === 'punct' && peek()!.val === ')') consume();
             return this.toSigned16(0x9f00 + ((fnum & 0x0f) << 4));
           }
@@ -15113,7 +16110,7 @@ export class BasicInterpreter {
               const indices: number[] = [];
               if (!(peek()?.type === 'punct' && peek()!.val === innerClose)) {
                 while (true) {
-                  indices.push(Math.floor(Number(parseXor()) || 0));
+                  indices.push(Math.floor(Number(parseImp()) || 0));
                   if (peek()?.type === 'punct' && peek()!.val === ',') {
                     consume();
                   } else {
@@ -15166,7 +16163,7 @@ export class BasicInterpreter {
                 const indices: number[] = [];
                 if (!(peek()?.type === 'punct' && peek()!.val === innerClose)) {
                   while (true) {
-                    indices.push(Math.floor(Number(parseXor()) || 0));
+                    indices.push(Math.floor(Number(parseImp()) || 0));
                     if (peek()?.type === 'punct' && peek()!.val === ',') {
                       consume();
                     } else {
@@ -15188,7 +16185,7 @@ export class BasicInterpreter {
           }
           if (!strArgLoc) {
             if (!(peek()?.type === 'punct' && peek()!.val === ')')) {
-              argVal = parseXor();
+              argVal = parseImp();
             }
           }
           if (peek()?.type === 'punct' && peek()!.val === ')') consume();
@@ -15202,7 +16199,7 @@ export class BasicInterpreter {
               if (name === 'INPUT$' && peek()?.type === 'punct' && peek()!.val === '#') {
                 consume();
               }
-              args.push(parseXor());
+              args.push(parseImp());
               if (peek()?.type === 'punct' && peek()!.val === ',') {
                 consume();
               } else {
@@ -15243,14 +16240,14 @@ export class BasicInterpreter {
       let last: BasicVal = '';
       while (pos < tokens.length) {
         const startPos = pos;
-        last = parseXor();
+        last = parseImp();
         onPrintVal(last);
         if (pos === startPos) pos++;
       }
       return last;
     }
 
-    return parseXor();
+    return parseImp();
   }
 
   private evalFunctionOrArray(name: string, args: BasicVal[]): BasicVal {
@@ -15297,7 +16294,7 @@ export class BasicInterpreter {
       case 'INT':
         return Math.floor(num0);
       case 'CINT':
-        return Math.round(num0);
+        return this.msxCint(num0);
       case 'CSNG':
       case 'CDBL':
         return num0;
@@ -15455,15 +16452,72 @@ export class BasicInterpreter {
       case 'EOF': {
         const h = this.openFiles.get(Math.floor(num0));
         if (!h) return -1;
+        if (h.mode === 'RANDOM' && h.rawBytes) {
+          const recLen = h.recordLen ?? 128;
+          return (h.currentRecord ?? 0) * recLen >= h.rawBytes.length ? -1 : 0;
+        }
         return h.readIdx >= h.lines.length ? -1 : 0;
       }
       case 'LOC': {
         const h = this.openFiles.get(Math.floor(num0));
-        return h ? h.readIdx : 0;
+        if (!h) return 0;
+        if (h.mode === 'RANDOM') return h.currentRecord ?? 0;
+        return h.readIdx;
       }
       case 'LOF': {
         const h = this.openFiles.get(Math.floor(num0));
-        return h ? h.lines.join('\n').length : 0;
+        if (!h) return 0;
+        if (h.mode === 'RANDOM' && h.rawBytes) return h.rawBytes.length;
+        return h.lines.join('\n').length;
+      }
+      case 'CVI': {
+        const b0 = str0.length > 0 ? str0.charCodeAt(0) & 0xff : 0;
+        const b1 = str0.length > 1 ? str0.charCodeAt(1) & 0xff : 0;
+        const u = b0 | (b1 << 8);
+        return u >= 0x8000 ? u - 0x10000 : u;
+      }
+      case 'CVS':
+      case 'CVD': {
+        const mantissaBytes = name === 'CVS' ? 3 : 7;
+        const b0 = str0.length > 0 ? str0.charCodeAt(0) & 0xff : 0;
+        if ((b0 & 0x7f) === 0) return 0;
+        const neg = (b0 & 0x80) !== 0;
+        const exp = (b0 & 0x7f) - 0x40;
+        let digits = '';
+        for (let i = 1; i <= mantissaBytes; i++) {
+          const b = i < str0.length ? str0.charCodeAt(i) & 0xff : 0;
+          const hi = (b >> 4) & 0x0f;
+          const lo = b & 0x0f;
+          digits += String(hi <= 9 ? hi : 0) + String(lo <= 9 ? lo : 0);
+        }
+        const val = Number(`0.${digits}`) * Math.pow(10, exp);
+        return neg ? -val : val;
+      }
+      case 'MKI$': {
+        const v = Math.round(num0) & 0xffff;
+        return String.fromCharCode(v & 0xff, (v >> 8) & 0xff);
+      }
+      case 'MKS$':
+      case 'MKD$': {
+        const totalBytes = name === 'MKS$' ? 4 : 8;
+        const digitCount = (totalBytes - 1) * 2;
+        if (!Number.isFinite(num0) || num0 === 0) {
+          return '\x00'.repeat(totalBytes);
+        }
+        const neg = num0 < 0;
+        const absVal = Math.abs(num0);
+        const sci = absVal.toExponential(digitCount - 1); // e.g. "1.25000e+1"
+        const [mantStr, expStr] = sci.split('e');
+        const exp = parseInt(expStr, 10) + 1; // MSX BCD uses 0.d1d2... * 10^exp
+        const digits = mantStr.replace('.', '').padEnd(digitCount, '0').slice(0, digitCount);
+        const expByte = Math.max(1, Math.min(0x7f, exp + 0x40)) | (neg ? 0x80 : 0);
+        let out = String.fromCharCode(expByte);
+        for (let i = 0; i < digitCount; i += 2) {
+          const hi = (digits.charCodeAt(i) - 48) & 0x0f;
+          const lo = (digits.charCodeAt(i + 1) - 48) & 0x0f;
+          out += String.fromCharCode((hi << 4) | lo);
+        }
+        return out;
       }
       case 'PAD': {
         return this.readPad(num0);
@@ -15481,7 +16535,8 @@ export class BasicInterpreter {
       case 'PLAY': {
         this.polledThisStep = true;
         this.stallWaitFlags.add('PLAY');
-        return this.audio.isMmlPlaying() ? -1 : 0;
+        const ch = Math.floor(num0);
+        return this.audio.isMmlPlaying(ch >= 1 && ch <= 3 ? ch : undefined) ? -1 : 0;
       }
       case 'PEEK': {
         const addr = Math.floor(num0) & 0xffff;
@@ -15572,7 +16627,7 @@ export class BasicInterpreter {
 
   private tokenize(expr: string): Token[] {
     const tokens: Token[] = [];
-    const OP_WORDS = new Set(['AND', 'OR', 'XOR', 'MOD', 'NOT']);
+    const OP_WORDS = new Set(['AND', 'OR', 'XOR', 'EQV', 'IMP', 'MOD', 'NOT']);
     const BUILTIN_NAMES = new Set([
       'RND', 'INT', 'CINT', 'CSNG', 'CDBL', 'FIX', 'ABS', 'SGN', 'SQR',
       'SIN', 'COS', 'TAN', 'ATN', 'EXP', 'LOG',
@@ -15580,6 +16635,7 @@ export class BasicInterpreter {
       'HEX$', 'BIN$', 'OCT$', 'VAL', 'SPACE$', 'SPC', 'TAB', 'STRING$', 'INPUT$',
       'POINT', 'VPEEK', 'PEEK', 'VARPTR', 'VDP', 'BASE', 'PAD', 'PDL', 'INP', 'PLAY',
       'CSRLIN', 'POS', 'LPOS', 'EOF', 'LOC', 'LOF', 'FRE', 'ERR', 'ERL', 'TIME',
+      'CVI', 'CVS', 'CVD', 'MKI$', 'MKS$', 'MKD$',
       'USR', 'USR0', 'USR1', 'USR2', 'USR3', 'USR4', 'USR5', 'USR6', 'USR7', 'USR8', 'USR9',
       'STICK', 'STRIG', 'INKEY$', 'SPRITE$',
     ]);
@@ -15690,7 +16746,7 @@ export class BasicInterpreter {
       // 1. After a value token (e.g. VPEEK(...)ORVPEEK(...), 0ANDS, 0ANDFNA, 32ORX, 46AND255, 2MOD2),
       //    a leading binary operator keyword MUST be split off!
       if (prevIsValue()) {
-        for (const op of ['XOR', 'AND', 'MOD', 'OR']) {
+        for (const op of ['XOR', 'AND', 'EQV', 'IMP', 'MOD', 'OR']) {
           if (upper === op) {
             tokens.push({ type: 'ident', val: op });
             return;
@@ -15833,6 +16889,10 @@ export class BasicInterpreter {
           i += 2;
           let hex = '';
           while (i < expr.length && /[0-9A-Fa-f]/.test(expr[i])) {
+            // Stop before space-omitted operator keywords whose first letter is a hex digit (AND, EQV)
+            if (hex.length > 0 && /^(?:AND|EQV)/i.test(expr.slice(i))) {
+              break;
+            }
             hex += expr[i++];
           }
           tokens.push({ type: 'num', val: String(hex ? parseInt(hex, 16) : 0) });
@@ -15864,6 +16924,14 @@ export class BasicInterpreter {
         let n = '';
         while (i < expr.length && ((expr[i] >= '0' && expr[i] <= '9') || expr[i] === '.')) {
           n += expr[i++];
+        }
+        // Optional MSX BASIC scientific notation exponent (e.g. 1E-2, 2.5D+4)
+        if (i < expr.length && (expr[i] === 'E' || expr[i] === 'e' || expr[i] === 'D' || expr[i] === 'd')) {
+          const expMatch = expr.slice(i + 1).match(/^([+-]?\d+)/);
+          if (expMatch) {
+            n += 'E' + expMatch[1];
+            i += 1 + expMatch[1].length;
+          }
         }
         // Optional BASIC numeric type suffix (! single, # double, % integer)
         if (i < expr.length && (expr[i] === '!' || expr[i] === '#' || expr[i] === '%')) {

@@ -856,7 +856,16 @@ export class MsxDisplay {
     const satBase = this.getSpriteAttrBase();
     const sentinelY = this.getSpriteEndSentinelY();
     const defaultColor = this.fgColor & 0x0f;
-    this.vram.fill(0, sptBase, Math.min(this.vram.length, sptBase + 0x0800));
+    const pgtBase =
+      this.screenMode === 2 || this.screenMode === 4
+        ? ((this.vdpRegs[4] & 0x3c) * 0x0800) & 0x1ffff
+        : ((this.vdpRegs[4] & 0x3f) * 0x0800) & 0x1ffff;
+    const pgtEnd = this.screenMode === 2 || this.screenMode === 4 ? pgtBase + 0x1800 : pgtBase + 0x0800;
+    const sptOverlapsPgt =
+      this.screenMode <= 4 && sptBase < pgtEnd && sptBase + 0x0800 > pgtBase;
+    if (!sptOverlapsPgt) {
+      this.vram.fill(0, sptBase, Math.min(this.vram.length, sptBase + 0x0800));
+    }
     this.vram.fill(0, satBase, Math.min(this.vram.length, satBase + 0x80));
     if (this.screenMode >= 4) {
       const sctBase = this.getSpriteColorBase();
@@ -1958,22 +1967,51 @@ export class MsxDisplay {
     this.vdpRegs[0] =
       m === 2 ? 0x02 : m === 4 ? 0x04 : m === 5 ? 0x06 : m === 6 ? 0x08 : m === 7 ? 0x0a : m >= 8 ? 0x0e : 0x00;
     this.vdpRegs[1] = (m === 0 ? 0xf0 : m === 3 ? 0xe8 : 0xe0) | (this.spriteSize & 0x03);
-    this.vdpRegs[2] = m >= 5 ? 0x1f : m === 0 ? 0 : m === 3 ? 2 : 6;
-    this.vdpRegs[3] = m === 2 || m === 4 ? 0xff : m === 1 ? 0x80 : 0x00;
-    this.vdpRegs[4] = m === 0 ? 0x01 : m === 2 || m === 4 ? 0x03 : 0x00;
-    this.vdpRegs[5] = m === 4 ? 0x3f : m === 5 || m === 6 ? 0xef : m >= 7 ? 0xf7 : 0x36;
-    this.vdpRegs[6] = m === 5 || m === 6 ? 0x0f : m >= 7 ? 0x1e : 0x07;
+    const modeBase = m * 5;
+    const pntAddr = this.baseAddrs[modeBase] ?? (m === 0 ? 0x0000 : m === 3 ? 0x0800 : 0x1800);
+    const ctAddr = this.baseAddrs[modeBase + 1] ?? (m === 1 || m === 2 || m === 4 ? 0x2000 : 0x0000);
+    const pgtAddr = this.baseAddrs[modeBase + 2] ?? (m === 0 ? 0x0800 : 0x0000);
+    const satAddr =
+      this.baseAddrs[modeBase + 3] ??
+      (m === 4 ? 0x1e00 : m === 5 || m === 6 ? 0x7600 : m >= 7 ? 0xfa00 : 0x1b00);
+    const sptAddr =
+      this.baseAddrs[modeBase + 4] ??
+      (m === 5 || m === 6 ? 0x7800 : m >= 7 ? 0xf000 : 0x3800);
+
+    this.vdpRegs[2] = m >= 5 ? 0x1f : (pntAddr >> 10) & 0x7f;
+    this.vdpRegs[3] =
+      m === 2 || m === 4
+        ? ((ctAddr >> 6) & 0x80) | 0x7f
+        : m === 1
+          ? (ctAddr >> 6) & 0xff
+          : m === 0
+            ? (ctAddr >> 6) & 0xff
+            : 0x00;
+    this.vdpRegs[4] =
+      m >= 5
+        ? 0x00
+        : m === 2 || m === 4
+          ? ((pgtAddr >> 11) & 0x3c) | 0x03
+          : (pgtAddr >> 11) & 0x3f;
+    this.vdpRegs[5] =
+      m === 0
+        ? 0x36
+        : m >= 4
+          ? ((satAddr >> 7) & 0xf8) | 0x07
+          : (satAddr >> 7) & 0x7f;
+    this.vdpRegs[6] = m === 0 ? 0x07 : (sptAddr >> 11) & 0x3f;
     this.vdpRegs[7] = ((this.fgColor & 0x0f) << 4) | (this.bdColor & 0x0f);
     this.vdpRegs[8] = 0x08; // VR=1, SPD=0
     this.vdpRegs[9] = m >= 5 ? 0x80 : 0x00; // LN=1 (212 lines) in MSX2 bitmap modes
-    this.vdpRegs[11] = m >= 7 ? 0x01 : 0x00; // SAT A16..A15 (&HFA00 in SCREEN 7..12)
+    this.vdpRegs[10] = m === 1 || m === 2 || m === 4 ? (ctAddr >> 14) & 0x07 : 0x00;
+    this.vdpRegs[11] = m === 0 ? 0x00 : (satAddr >> 15) & 0x03; // SAT A16..A15 (&HFA00 in SCREEN 7..12)
     this.vdpRegs[25] = m === 12 ? 0x08 : m === 10 || m === 11 ? 0x18 : 0x00; // V9958 YJK/YAE
     this.vdpPaletteLatch = false;
     this.vdpPaletteFirstByte = 0;
     this.vdpCmdBorderDetect = false;
     this.vdpCmdBorderX = 0;
     this.vdpCmdTransfer = null;
-    this.printNameTableBase = m === 0 ? 0x0000 : 0x1800;
+    this.printNameTableBase = m <= 4 ? pntAddr & 0x1ffff : 0x1800;
     if (m === 0) {
       this.baseAddrs[1] = 0x0000;
       this.baseAddrs[2] = 0x0800;
@@ -2025,19 +2063,32 @@ export class MsxDisplay {
     this.gfxHeight = MSX_HEIGHT;
     this.displayPage = 0;
     this.activePage = 0;
+    const modeBase = m * 5;
+    const pntAddr = this.baseAddrs[modeBase] ?? (m === 0 ? 0x0000 : m === 3 ? 0x0800 : 0x1800);
+    const ctAddr = this.baseAddrs[modeBase + 1] ?? (m === 1 || m === 2 ? 0x2000 : 0x0000);
+    const pgtAddr = this.baseAddrs[modeBase + 2] ?? (m === 0 ? 0x0800 : 0x0000);
+    const satAddr = this.baseAddrs[modeBase + 3] ?? 0x1b00;
+    const sptAddr = this.baseAddrs[modeBase + 4] ?? 0x3800;
     this.vdpRegs[0] = m === 2 ? 0x02 : 0x00;
     this.vdpRegs[1] = (m === 0 ? 0xf0 : m === 3 ? 0xe8 : 0xe0) | (this.spriteSize & 0x03);
-    this.vdpRegs[2] = m === 0 ? 0x00 : m === 3 ? 0x02 : 0x06;
+    this.vdpRegs[2] = (pntAddr >> 10) & 0x7f;
     if (m === 1) {
-      this.vdpRegs[3] = 0x80;
+      this.vdpRegs[3] = (ctAddr >> 6) & 0xff;
     } else if (m === 2) {
-      this.vdpRegs[3] = 0xff;
+      this.vdpRegs[3] = ((ctAddr >> 6) & 0x80) | 0x7f;
     }
-    this.vdpRegs[4] = m === 0 ? (this.textCols > 40 ? 0x02 : 0x01) : m === 2 ? 0x03 : 0x00;
-    this.vdpRegs[5] = 0x36;
-    this.vdpRegs[6] = 0x07;
-    this.vdpRegs[10] = 0x00;
-    this.vdpRegs[11] = 0x00;
+    this.vdpRegs[4] =
+      m === 0
+        ? this.textCols > 40
+          ? 0x02
+          : (pgtAddr >> 11) & 0x3f
+        : m === 2
+          ? ((pgtAddr >> 11) & 0x3c) | 0x03
+          : (pgtAddr >> 11) & 0x3f;
+    this.vdpRegs[5] = m === 0 ? 0x36 : (satAddr >> 7) & 0x7f;
+    this.vdpRegs[6] = m === 0 ? 0x07 : (sptAddr >> 11) & 0x3f;
+    this.vdpRegs[10] = m === 1 || m === 2 ? (ctAddr >> 14) & 0x07 : 0x00;
+    this.vdpRegs[11] = m === 0 ? 0x00 : (satAddr >> 15) & 0x03;
     this.vdpRegs[14] = 0x00;
     this.vdpLatch = false;
     this.vdpPaletteLatch = false;
@@ -4315,8 +4366,21 @@ export class MsxDisplay {
       }
     }
     const sp = this.spritePlanes[p];
-    if (x !== undefined && Number.isFinite(x)) sp.x = Math.floor(x);
-    if (y !== undefined && Number.isFinite(y)) sp.y = Math.floor(y);
+    if (x !== undefined && Number.isFinite(x)) {
+      const ix = Math.floor(x);
+      if (ix < 0 && ix >= -32) {
+        sp.ec = true;
+        sp.x = (ix + 32) & 0xff;
+      } else {
+        sp.ec = false;
+        sp.x = ix & 0xff;
+      }
+    }
+    if (y !== undefined && Number.isFinite(y)) {
+      // TMS9918A / V9938 displays sprites at SAT_Y + 1, so MSX BASIC PUT SPRITE stores (y - 1) & 0xFF
+      // (Y=0 -> 255 renders at scanline 0; Y=208 -> 207 hides only plane p without triggering Y=208 sentinel).
+      sp.y = (Math.floor(y) - 1) & 0xff;
+    }
     if (color !== undefined && Number.isFinite(color)) {
       sp.color = ((Math.floor(color) % 16) + 16) % 16;
       sp.colorSet = true;
@@ -4330,12 +4394,19 @@ export class MsxDisplay {
     this.vram[entryBase] = sp.y & 0xff;
     this.vram[entryBase + 1] = sp.x & 0xff;
     this.vram[entryBase + 2] = (this.spriteSize >= 2 ? (sp.pattern & 63) * 4 : sp.pattern) & 0xff;
-    this.vram[entryBase + 3] = sp.color & 0x0f;
-    if (this.screenMode >= 4 && color !== undefined && Number.isFinite(color)) {
+    this.vram[entryBase + 3] = (sp.ec ? 0x80 : 0) | (sp.color & 0x0f);
+    if (this.screenMode >= 4) {
       const sctBase = (this.getSpriteColorBase() + p * 16) & 0x1ffff;
-      const cByte = sp.color & 0x0f;
-      for (let row = 0; row < 16; row++) {
-        this.vram[(sctBase + row) & 0x1ffff] = cByte;
+      if (color !== undefined && Number.isFinite(color)) {
+        const cByte = (sp.ec ? 0x80 : 0) | (sp.color & 0x0f);
+        for (let row = 0; row < 16; row++) {
+          this.vram[(sctBase + row) & 0x1ffff] = cByte;
+        }
+      } else if (x !== undefined && Number.isFinite(x)) {
+        for (let row = 0; row < 16; row++) {
+          const cur = this.vram[(sctBase + row) & 0x1ffff];
+          this.vram[(sctBase + row) & 0x1ffff] = sp.ec ? cur | 0x80 : cur & 0x7f;
+        }
       }
     }
     this.hasActiveSprites = true;
@@ -4373,7 +4444,10 @@ export class MsxDisplay {
     const p = Math.floor(plane);
     if (p < 0 || p >= 32) return { x: 0, y: 0 };
     const sp = this.spritePlanes[p];
-    return { x: sp.x, y: sp.y };
+    return {
+      x: sp.ec ? sp.x - 32 : sp.x,
+      y: this.getEffectiveSpriteY(sp.y) + 1,
+    };
   }
 
   private hasMode2SpriteColor(plane: number): boolean {
@@ -6705,7 +6779,7 @@ export class MsxDisplay {
       if (!hasColor) continue;
       const by = this.getEffectiveSpriteY((sp.y - vScroll) & 0xff) + 1;
       if (by >= visH || by <= -size) continue;
-      active.push({ sp, x: sp.x, y: by });
+      active.push({ sp, x: sp.ec ? sp.x - 32 : sp.x, y: by });
     }
 
     for (let a = 0; a < active.length; a++) {
@@ -6765,7 +6839,7 @@ export class MsxDisplay {
       const by = this.getEffectiveSpriteY((sp.y - vScroll) & 0xff) + 1;
       if (by >= visH || by <= -size) continue;
       if (this.screenMode >= 4 && !this.hasMode2SpriteColor(i)) continue;
-      active.push({ sp, x: sp.x, y: by });
+      active.push({ sp, x: sp.ec ? sp.x - 32 : sp.x, y: by });
     }
 
     let firstY = -1;

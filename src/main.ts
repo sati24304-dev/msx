@@ -948,9 +948,7 @@ class RetroBasicDojoApp {
             this.interpreter.setPadState(coords.px, coords.py, left, right);
           }
         }
-        if (document.activeElement instanceof HTMLElement) {
-          document.activeElement.blur();
-        }
+        this.focusMsxScreen();
       });
 
       target.addEventListener('pointermove', (e) => {
@@ -1008,6 +1006,7 @@ class RetroBasicDojoApp {
     this.btnDebugLog.addEventListener('click', () => {
       this.audio.unlock();
       this.audio.playClick();
+      this.btnDebugLog.blur();
       this.toggleDebugLog();
     });
 
@@ -1039,10 +1038,10 @@ class RetroBasicDojoApp {
       this.setDisplayOutputMode(nextMode, true, true);
     });
 
-    // Clicking the MSX border area around the canvas also releases editor focus for keyboard play
+    // Clicking the MSX border area around the canvas also focuses MSX screen for keyboard play
     this.msxScreenStage.addEventListener('pointerdown', (e) => {
-      if (e.target === this.msxScreenStage && document.activeElement instanceof HTMLElement) {
-        document.activeElement.blur();
+      if (e.target === this.msxScreenStage) {
+        this.focusMsxScreen();
       }
     });
 
@@ -1050,6 +1049,7 @@ class RetroBasicDojoApp {
     this.btnFullscreen.addEventListener('click', () => {
       this.audio.unlock();
       this.audio.playClick();
+      this.btnFullscreen.blur();
       this.toggleFullscreen();
     });
 
@@ -1148,6 +1148,7 @@ class RetroBasicDojoApp {
     this.fileLoadInput.addEventListener('change', () => {
       const files = this.fileLoadInput.files;
       if (!files || files.length === 0) return;
+      window.focus();
       void this.handleBrowserFileList(Array.from(files), {
         source: 'load-btn',
         autoRun: true,
@@ -1310,15 +1311,50 @@ class RetroBasicDojoApp {
       });
     }
 
-    // MSX INPUT submission
+    // MSX INPUT / INKEY$ fallback submission
     this.msxInputForm.addEventListener('submit', (e) => {
       e.preventDefault();
-      if (this.interpreter.getStatus() !== 'INPUT') return;
-      this.audio.unlock();
-      this.audio.playClick();
+      const status = this.interpreter.getStatus();
+      if (status === 'INPUT') {
+        this.audio.unlock();
+        this.audio.playClick();
+        const val = this.msxInputField.value;
+        this.msxInputField.value = '';
+        this.interpreter.submitInput(val);
+        return;
+      }
+      if (status === 'RUNNING' && this.msxInputForm.dataset.mode === 'inkey') {
+        this.audio.unlock();
+        const val = this.msxInputField.value;
+        this.msxInputField.value = '';
+        if (val.length > 0) {
+          this.pushInkeyText(val);
+        } else {
+          this.interpreter.pushInkey('\r');
+        }
+        this.focusMsxScreen();
+      }
+    });
+
+    this.msxInputField.addEventListener('input', (e) => {
+      if (this.interpreter.getStatus() !== 'RUNNING') return;
+      if (this.msxInputForm.dataset.mode !== 'inkey') return;
+      if ((e as InputEvent).isComposing) return;
       const val = this.msxInputField.value;
+      if (!val) return;
+      this.audio.unlock();
       this.msxInputField.value = '';
-      this.interpreter.submitInput(val);
+      this.pushInkeyText(val);
+    });
+
+    this.msxInputField.addEventListener('compositionend', () => {
+      if (this.interpreter.getStatus() !== 'RUNNING') return;
+      if (this.msxInputForm.dataset.mode !== 'inkey') return;
+      const val = this.msxInputField.value;
+      if (!val) return;
+      this.audio.unlock();
+      this.msxInputField.value = '';
+      this.pushInkeyText(val);
     });
 
     // Paste modal
@@ -1362,6 +1398,7 @@ class RetroBasicDojoApp {
     this.binDiskFileInput.addEventListener('change', () => {
       const files = this.binDiskFileInput.files;
       if (!files || files.length === 0) return;
+      window.focus();
       void this.handleBrowserFileList(Array.from(files), {
         source: 'bindisk',
         autoRun: true,
@@ -1387,6 +1424,7 @@ class RetroBasicDojoApp {
       const files = e.dataTransfer?.files;
       if (!files || files.length === 0) return;
       this.audio.unlock();
+      window.focus();
       void this.handleBrowserFileList(Array.from(files), {
         source: 'bindisk',
         autoRun: true,
@@ -1429,6 +1467,7 @@ class RetroBasicDojoApp {
       const files = e.dataTransfer?.files;
       if (!files || files.length === 0) return;
       this.audio.unlock();
+      window.focus();
       const inBinModal = !this.binDiskModal.classList.contains('hidden');
       void this.handleBrowserFileList(Array.from(files), {
         source: inBinModal ? 'bindisk' : 'global-drop',
@@ -1458,6 +1497,39 @@ class RetroBasicDojoApp {
         );
       }
     });
+  }
+
+  private focusMsxScreen(): void {
+    if (
+      document.activeElement instanceof HTMLElement &&
+      document.activeElement !== this.msxInputField &&
+      document.activeElement !== this.msxCanvas
+    ) {
+      document.activeElement.blur();
+    }
+    try {
+      window.focus();
+      this.msxCanvas.focus({ preventScroll: true });
+    } catch {
+      // Ignore focus errors in restricted frames
+    }
+  }
+
+  private pushInkeyText(text: string): void {
+    for (const rawCh of text) {
+      if (rawCh === '\u3000') {
+        this.interpreter.pushInkey(' ');
+        continue;
+      }
+      const cp = rawCh.charCodeAt(0);
+      const normalized =
+        cp >= 0xff01 && cp <= 0xff5e ? String.fromCharCode(cp - 0xfee0) : rawCh;
+      if (normalized >= 'a' && normalized <= 'z') {
+        this.interpreter.pushInkey(normalized.toUpperCase());
+      } else {
+        this.interpreter.pushInkey(normalized);
+      }
+    }
   }
 
   private handleMsxKeyDown(e: KeyboardEvent): void {
@@ -1511,7 +1583,9 @@ class RetroBasicDojoApp {
       code === 'Tab' ||
       code === 'Home' ||
       code === 'Insert' ||
-      code === 'Delete'
+      code === 'Delete' ||
+      e.key === '/' ||
+      e.key === "'"
     ) {
       e.preventDefault();
     }
@@ -1568,8 +1642,8 @@ class RetroBasicDojoApp {
       this.interpreter.pushInkey('\x1b');
     } else if (e.key === '\u3000') {
       this.interpreter.pushInkey(' ');
-    } else if (e.key === 'Process' || e.key === 'Unidentified' || e.isComposing) {
-      // Japanese IME or mobile virtual keyboard: fall back to physical key code
+    } else if (e.key === 'Process' || e.key === 'Unidentified' || e.key === 'Dead' || e.isComposing) {
+      // Japanese IME, dead keys, or mobile virtual keyboard: fall back to physical key code
       pushFromPhysicalCode();
     } else if (e.key.length === 1) {
       // Normalize fullwidth ASCII (e.g. ｅ/Ｅ/１) to halfwidth ASCII
@@ -1584,6 +1658,8 @@ class RetroBasicDojoApp {
       } else if (!pushFromPhysicalCode()) {
         this.interpreter.pushInkey(normalized);
       }
+    } else {
+      pushFromPhysicalCode();
     }
   }
 
@@ -1784,13 +1860,8 @@ class RetroBasicDojoApp {
   }
 
   public runProgram(): void {
-    // Release focus from editor/file inputs so INKEY$/STICK/STRIG receive keys immediately (including auto-run)
-    if (
-      document.activeElement instanceof HTMLElement &&
-      document.activeElement !== this.msxInputField
-    ) {
-      document.activeElement.blur();
-    }
+    // Focus MSX screen and release editor/file focus so INKEY$/STICK/STRIG receive keys immediately (including auto-run)
+    this.focusMsxScreen();
     this.heldKeys.clear();
     this.interpreter.clearInput();
     const basicCode = this.editor.value;
@@ -4565,9 +4636,7 @@ class RetroBasicDojoApp {
       this.btnFullscreen.textContent = '✕ 閉じる (Shift+ESC)';
       this.btnFullscreen.setAttribute('aria-label', '全画面表示を閉じる');
       this.btnFullscreen.title = '元の分割画面に戻る (実行中はShift+ESC / 待機中はESC)';
-      if (document.activeElement instanceof HTMLElement) {
-        document.activeElement.blur();
-      }
+      this.focusMsxScreen();
     } else {
       this.btnFullscreen.textContent = '⛶ 全画面';
       this.btnFullscreen.setAttribute('aria-label', '実行画面を全画面表示');
@@ -4676,6 +4745,7 @@ class RetroBasicDojoApp {
   }
 
   private handleInputRequest(prompt: string): void {
+    this.msxInputForm.dataset.mode = 'input';
     this.msxInputForm.classList.add('waiting');
     this.msxInputLabel.textContent = prompt;
     this.msxInputField.disabled = false;
@@ -4686,6 +4756,7 @@ class RetroBasicDojoApp {
   }
 
   private handleInputResolved(): void {
+    this.msxInputForm.dataset.mode = '';
     this.msxInputForm.classList.remove('waiting');
     this.msxInputLabel.textContent = 'INPUT >';
     this.msxInputField.disabled = true;
@@ -4693,10 +4764,38 @@ class RetroBasicDojoApp {
     this.msxInputField.placeholder = 'INPUT実行時にここへ入力してEnter';
   }
 
+  private syncInkeyInputBar(): void {
+    if (this.msxInputForm.dataset.mode === 'input') return;
+    const inkeyWaiting = this.interpreter.isInkeyPollingActive();
+    if (inkeyWaiting) {
+      if (this.msxInputForm.dataset.mode !== 'inkey') {
+        this.msxInputForm.dataset.mode = 'inkey';
+        this.msxInputForm.classList.add('waiting');
+        this.msxInputLabel.textContent = 'KEY >';
+        this.msxInputField.disabled = false;
+        this.msxInputSubmit.disabled = false;
+        this.msxInputField.placeholder = 'キー入力待ち（直接キーを押すか、ここに入力）';
+      }
+    } else if (this.msxInputForm.dataset.mode === 'inkey') {
+      const hadFocus = document.activeElement === this.msxInputField;
+      this.msxInputForm.dataset.mode = '';
+      this.msxInputForm.classList.remove('waiting');
+      this.msxInputLabel.textContent = 'INPUT >';
+      this.msxInputField.value = '';
+      this.msxInputField.disabled = true;
+      this.msxInputSubmit.disabled = true;
+      this.msxInputField.placeholder = 'INPUT実行時にここへ入力してEnter';
+      if (hadFocus && this.interpreter.getStatus() === 'RUNNING') {
+        this.focusMsxScreen();
+      }
+    }
+  }
+
   private syncOutputState(): void {
     this.state.outputLines = this.display.getOutputLines();
     this.state.screenMode = this.display.screenMode;
     this.state.cpuMode = this.interpreter.cpuMode;
+    this.syncInkeyInputBar();
   }
 
   private showToast(message: string, kind: 'info' | 'success' | 'warn' | 'error'): void {

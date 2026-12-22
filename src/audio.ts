@@ -131,6 +131,8 @@ export class RetroAudio {
   private programAudioPaused = false;
   private psgEnvPausedOffsetSec = 0;
   private mmlQueueEndMs = 0;
+  private mmlChannelEndMs: number[] = [0, 0, 0];
+  private fmChannelEndMs: number[] = Array(9).fill(0);
   private fmMusicEnabled = false;
   private mmlChannelState: MmlState[] = [
     createDefaultMmlState(),
@@ -957,7 +959,14 @@ export class RetroAudio {
     return Math.max(0, this.mmlQueueEndMs - now);
   }
 
-  public isMmlPlaying(): boolean {
+  public isMmlPlaying(channel?: number): boolean {
+    if (this.programAudioPaused) {
+      return this.pausedMmlQueueRemainingMs > 0;
+    }
+    const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    if (channel !== undefined && channel >= 1 && channel <= 3) {
+      return this.mmlChannelEndMs[channel - 1] > now;
+    }
     return this.getMmlQueuedMs() > 0;
   }
 
@@ -970,6 +979,8 @@ export class RetroAudio {
     this.pausedMmlEntries = [];
     this.pausedMmlQueueRemainingMs = 0;
     this.mmlQueueEndMs = 0;
+    this.mmlChannelEndMs.fill(0);
+    this.fmChannelEndMs.fill(0);
     this.syncBgmPlayback();
   }
 
@@ -987,10 +998,9 @@ export class RetroAudio {
     const isFm = device === 2;
     const maxCh = isFm ? 9 : 3;
     const stateBank = isFm ? this.fmChannelState : this.mmlChannelState;
+    const endBank = isFm ? this.fmChannelEndMs : this.mmlChannelEndMs;
     const token = this.activeMmlToken;
     const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
-    const baseStartMs = Math.max(now, this.mmlQueueEndMs);
-    let maxChannelDuration = 0;
 
     // Real MSX PLAY overwrites the PSG registers of the channels it plays,
     // so silence any lingering SOUND-driven tone/noise on those channels.
@@ -1016,6 +1026,18 @@ export class RetroAudio {
     );
     const polyScale = isFm ? 1 / Math.sqrt(activeCount) : activeCount > 1 ? 0.65 : 1;
 
+    // Synchronize start time across channels provided in the SAME PLAY call,
+    // while allowing independent channels (e.g. PLAY "", "O5C") to start immediately.
+    let sharedStartMs = now;
+    for (let ch = 0; ch < Math.min(maxCh, list.length); ch++) {
+      if (list[ch] && list[ch].trim()) {
+        if (endBank[ch] > sharedStartMs) {
+          sharedStartMs = endBank[ch];
+        }
+      }
+    }
+
+    let anyQueued = false;
     for (let ch = 0; ch < Math.min(maxCh, list.length); ch++) {
       const mml = list[ch];
       if (!mml) continue;
@@ -1025,7 +1047,7 @@ export class RetroAudio {
       const detuneCents = isFm && activeCount > 2 ? (ch - (activeCount - 1) / 2) * 1.4 : 0;
 
       for (const n of notes) {
-        const delayMs = Math.max(0, baseStartMs - now + offsetMs);
+        const delayMs = Math.max(0, sharedStartMs - now + offsetMs);
         offsetMs += n.durationMs;
         if (n.freq > 0 && (n.gain > 0 || n.envelope) && typeof window !== 'undefined') {
           const gateRatio = isFm ? 0.9 : 0.86;
@@ -1055,13 +1077,17 @@ export class RetroAudio {
           }
         }
       }
-      if (offsetMs > maxChannelDuration) {
-        maxChannelDuration = offsetMs;
+      if (offsetMs > 0) {
+        const chEnd = sharedStartMs + Math.min(offsetMs, 120000);
+        endBank[ch] = chEnd;
+        if (chEnd > this.mmlQueueEndMs) {
+          this.mmlQueueEndMs = chEnd;
+        }
+        anyQueued = true;
       }
     }
 
-    if (maxChannelDuration > 0) {
-      this.mmlQueueEndMs = baseStartMs + Math.min(maxChannelDuration, 120000);
+    if (anyQueued) {
       this.syncBgmPlayback();
     }
   }

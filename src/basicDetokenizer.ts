@@ -612,6 +612,42 @@ export function detokenizeMsxBasic(bytes: Uint8Array, options?: DetokenizeOption
       }
     };
 
+    const isNextByteWordStart = (idx: number): boolean => {
+      if (idx >= bytes.byteLength) return false;
+      const nb = bytes[idx];
+      if ((nb >= 0x30 && nb <= 0x39) || (nb >= 0x41 && nb <= 0x5a) || (nb >= 0x61 && nb <= 0x7a)) {
+        return true;
+      }
+      if (
+        nb === 0x0b ||
+        nb === 0x0c ||
+        nb === 0x0d ||
+        nb === 0x0e ||
+        nb === 0x0f ||
+        (nb >= 0x11 && nb <= 0x1a) ||
+        nb === 0x1c ||
+        nb === 0x1d ||
+        nb === 0x1f
+      ) {
+        return true;
+      }
+      if (nb === 0xff && idx + 1 < bytes.byteLength) {
+        const nkw = EXTENDED_FF_TOKENS[bytes[idx + 1]];
+        return Boolean(nkw && /^[A-Z]/i.test(nkw));
+      }
+      if (nb >= 0x81 && nb <= 0xfc) {
+        const nkw = SINGLE_BYTE_TOKENS[nb];
+        return Boolean(nkw && /^[A-Z]/i.test(nkw));
+      }
+      return false;
+    };
+
+    const isNextByteDigit = (idx: number): boolean => {
+      if (idx >= bytes.byteLength) return false;
+      const nb = bytes[idx];
+      return (nb >= 0x30 && nb <= 0x39) || (nb >= 0x11 && nb <= 0x1a);
+    };
+
     while (pos < bytes.byteLength) {
       const b = bytes[pos++];
       if (b === 0x00) {
@@ -673,7 +709,7 @@ export function detokenizeMsxBasic(bytes: Uint8Array, options?: DetokenizeOption
       if (b === 0x3a && pos < bytes.byteLength && bytes[pos] === 0xa1) {
         flushLiteral();
         pos += 1;
-        out += ' ELSE ';
+        out += out.endsWith(' ') ? 'ELSE ' : ' ELSE ';
         continue;
       }
 
@@ -746,7 +782,13 @@ export function detokenizeMsxBasic(bytes: Uint8Array, options?: DetokenizeOption
         const sub = bytes[pos++];
         const kw = EXTENDED_FF_TOKENS[sub];
         if (kw) {
+          if (/^[A-Z]/i.test(kw) && /[A-Za-z0-9_$%!#]$/.test(out)) {
+            out += ' ';
+          }
           out += kw;
+          if (/[A-Za-z]$/.test(kw) && isNextByteWordStart(pos)) {
+            out += ' ';
+          }
         }
         continue;
       }
@@ -763,11 +805,21 @@ export function detokenizeMsxBasic(bytes: Uint8Array, options?: DetokenizeOption
         }
         const kw = SINGLE_BYTE_TOKENS[b];
         if (kw) {
+          if (/^[A-Z]/i.test(kw) && /[A-Za-z0-9_$%!#]$/.test(out)) {
+            out += ' ';
+          }
           out += kw;
           if (b === 0x8f || b === 0xe6) {
             inRem = true;
           } else if (b === 0x84) {
             inData = true;
+          } else if (
+            /[A-Za-z]$/.test(kw) &&
+            b !== 0xde &&
+            !(b === 0xdd && isNextByteDigit(pos)) &&
+            isNextByteWordStart(pos)
+          ) {
+            out += ' ';
           }
         }
         continue;
