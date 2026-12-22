@@ -494,9 +494,42 @@ export class BasicInterpreter {
     pendingHooks: Array<{ name: string; addr: number }>;
   } | null = null;
   private comProgramRunning = false;
-  // MSX2 256KB Memory Mapper (ports &HFC..&HFF): default segments [3, 2, 1, 0] map to page0Ram, page1Ram, ram[8000..BFFF], ram[C000..FFFF]
+  // MSX2 512KB Memory Mapper (ports &HFC..&HFF, 32 x 16KB segments):
+  // default segments [3, 2, 1, 0] map to page0Ram, page1Ram, ram[8000..BFFF], ram[C000..FFFF]
+  private static readonly MAPPER_TOTAL_SEGMENTS = 32;
+  private static readonly MAPPER_SEG_MASK = 0x1f;
+  private static readonly MAPPER_PRIMARY_SLOT = 0x03;
+  private static readonly MAPPER_JUMP_TABLE_ADDR = 0xf2b0;
+  private static readonly MEMMAN_FAST_CALL_ADDR = 0xf2e0;
+  private static readonly MEMMAN_FAST_CALL_8_ADDR = 0xf2e3;
+  private static readonly MAPPER_VAR_TABLE_ADDR = 0xf2e8;
+  private static readonly MEMMAN_FAST_CALL_3_ADDR = 0xf2f4;
+  private static readonly MEMMAN_FAST_CALL_1_ADDR = 0xf2f7;
+  private static readonly MEMMAN_FAST_CALL_2_ADDR = 0xf2fa;
+  private static readonly MEMMAN_PAGE3_POOL_START = 0xf108;
+  private static readonly MEMMAN_PAGE3_POOL_END = 0xf2af;
+  private static readonly MEMMAN_PAGE3_OVERFLOW_START = 0xe800;
+  private static readonly MEMMAN_PAGE3_OVERFLOW_END = 0xef00;
   private mapperRegs = new Uint8Array([3, 2, 1, 0]);
   private mapperExtraBanks = new Map<number, Uint8Array>();
+  // Segment allocation table: 0 = free, 1 = system/TPA, 2 = user-allocated (MEMMAN / MSX-DOS2)
+  private mapperSegState = new Uint8Array(32);
+  private memmanPage3PoolPtr = BasicInterpreter.MEMMAN_PAGE3_POOL_START;
+  private memmanPage3OverflowPtr = BasicInterpreter.MEMMAN_PAGE3_OVERFLOW_START;
+  // MEMMAN 2.4 registered TSR table (persists across .COM launches until full machine reset)
+  private memmanTsrs = new Map<
+    string,
+    { id: number; name: string; seg: number; slot: number; addr: number; sourceFile?: string }
+  >();
+  private memmanNextTsrId = 1;
+  private pendingTsrInstall: {
+    seg: number;
+    slot: number;
+    entryAddr: number;
+    filename: string;
+    headerName: string | null;
+    registeredNames: string[];
+  } | null = null;
   // MSX-DOS / Disk-BASIC BDOS (&HF37D / &H0005) state
   private bdosDtaAddr = 0x0080;
   private bdosSearchMatches: Array<{ name: string; bytes: Uint8Array }> = [];
@@ -506,6 +539,8 @@ export class BasicInterpreter {
   private bdosHandles = new Map<number, { name: string; bytes: Uint8Array; pos: number; writable: boolean }>();
   private bdosNextHandle = 3;
   private bdosLastError = 0;
+  private bdosRedirState = 0;
+  private bdosEnvVars = new Map<string, string>();
   private bdosConsoleLineBuf = '';
   private bdosCallStats = new Map<number, number>();
   private comProgramName = '';
@@ -710,7 +745,22 @@ export class BasicInterpreter {
   private biosWrtvrmCount = 0;
   private biosVoiceEnvShape = [8, 8, 8];
   private interSlotCallDepth = 0;
-  private interSlotReturnStack: Array<{ prevPrimary: number; primary: number; prevSec: number }> = [];
+  private interSlotReturnStack: Array<{
+    prevPrimary: number;
+    primary: number;
+    prevSec: number;
+    prevMapperPage?: number;
+    prevMapperSeg?: number;
+    fastCaltsrLog?: {
+      tag?: string;
+      label: string;
+      seg: number;
+      slot: number;
+      target: number;
+      inA: number;
+      inHl: number;
+    };
+  }> = [];
   private hCmdActive = false;
   private hCmdReturnedUnhandled = false;
 
@@ -845,10 +895,30 @@ export class BasicInterpreter {
     this.binFiles.clear();
     this.virtualFiles.clear();
     this.openFiles.clear();
+    this.clearMemmanTsrs();
     if (hadAny) {
       this.callbacks.onBinFilesChanged?.();
     }
     return removedCount;
+  }
+
+  public listMemmanTsrs(): Array<{
+    id: number;
+    name: string;
+    seg: number;
+    slot: number;
+    addr: number;
+    sourceFile?: string;
+  }> {
+    return Array.from(this.memmanTsrs.values()).map((t) => ({ ...t }));
+  }
+
+  public clearMemmanTsrs(): void {
+    this.memmanTsrs.clear();
+    this.memmanNextTsrId = 1;
+    this.pendingTsrInstall = null;
+    this.mapperExtraBanks.clear();
+    this.resetMapperAllocator();
   }
 
   public listBinFiles(): VirtualBinFile[] {
@@ -4725,7 +4795,7 @@ export class BasicInterpreter {
 
   // ---------- Z80 CPU, MSX BIOS, I/O Ports, POKE/OUT/DEFUSR/USR/BLOAD/BSAVE ----------
 
-  private initSystemHooks(): void {
+  private initSystemHooks(clearMemmanTsrs = false): void {
     // Clear Main ROM area (0x0000..0x3FFF) so stale bytes from prior runs cannot corrupt BIOS traps
     this.ram.fill(0x00, 0x0000, 0x4000);
     // Initialize MSX Main ROM header constants (&H0004 CGTABL, &H0006/&H0007 VDP ports, &H002B..&H002E version IDs)
@@ -4767,7 +4837,16 @@ export class BasicInterpreter {
     this.cartRomDevAddr = 0;
     this.cartRomSlotReg = 0xf0;
     this.mapperRegs.set([3, 2, 1, 0]);
-    this.mapperExtraBanks.clear();
+    this.pendingTsrInstall = null;
+    if (clearMemmanTsrs || this.memmanTsrs.size === 0) {
+      this.mapperExtraBanks.clear();
+      this.memmanTsrs.clear();
+      this.memmanNextTsrId = 1;
+      this.resetMapperAllocator();
+    } else {
+      // Preserve resident MEMMAN 2.4 TSRs and their allocated mapper segments across .COM / BASIC runs
+      this.ensureMapperJumpTables();
+    }
     this.bdosDtaAddr = 0x0080;
     this.bdosSearchMatches = [];
     this.bdosSearchIndex = 0;
@@ -4776,6 +4855,8 @@ export class BasicInterpreter {
     this.bdosHandles.clear();
     this.bdosNextHandle = 3;
     this.bdosLastError = 0;
+    this.bdosRedirState = 0;
+    this.bdosEnvVars.clear();
     this.bdosConsoleLineBuf = '';
     this.bdosCallStats.clear();
     this.comProgramName = '';
@@ -5761,6 +5842,11 @@ export class BasicInterpreter {
     this.interSlotReturnStack = [];
     this.hCmdActive = false;
     this.waitingForBlockingKey = false;
+    if (this.pendingTsrInstall) {
+      const tsr = this.pendingTsrInstall;
+      this.pendingTsrInstall = null;
+      this.finalizePendingTsrInstall(tsr);
+    }
     // Ensure Page 3/2 map back to Slot 3 RAM and Page 1/0 map back to Slot 0 Main/BASIC ROM when control returns to BASIC
     this.primarySlotReg = 0xf0;
 
@@ -6675,7 +6761,7 @@ export class BasicInterpreter {
       const spIdx = trimmedRaw.search(/\s/);
       if (spIdx > 0) {
         const candidateFile = this.getBinFile(trimmedRaw.slice(0, spIdx));
-        if (candidateFile?.isCom) {
+        if (candidateFile?.isCom || candidateFile?.isTsr) {
           binFile = candidateFile;
           comCmdArgs = trimmedRaw.slice(spIdx + 1).trim();
         }
@@ -6945,49 +7031,7 @@ export class BasicInterpreter {
       this.mapperRegs[1] = 2;
       this.mapperRegs[2] = 1;
       this.mapperRegs[3] = 0;
-
-      // Initialize zero page (0x0000..0x00FF) in Page 0 RAM
-      this.page0Ram.fill(0, 0x0000, 0x0100);
-      // 0x0000: JP 0x0000 (warm boot -> intercepted as program exit)
-      this.page0Ram[0x0000] = 0xc3;
-      this.page0Ram[0x0001] = 0x00;
-      this.page0Ram[0x0002] = 0x00;
-      // 0x0005: JP 0xF100 (BDOS entry intercepted at 0x0005 & 0xF100; (0x0006) = 0xF100 reports TPA top)
-      this.page0Ram[0x0005] = 0xc3;
-      this.page0Ram[0x0006] = 0x00;
-      this.page0Ram[0x0007] = 0xf1;
-      // MSX-DOS Page 0 inter-slot BIOS vectors (intercepted by handleSystemCall when comProgramRunning)
-      for (const vec of [0x000c, 0x0014, 0x001c, 0x0024, 0x0030, 0x0038]) {
-        this.page0Ram[vec] = 0xc3;
-        this.page0Ram[vec + 1] = vec & 0xff;
-        this.page0Ram[vec + 2] = (vec >> 8) & 0xff;
-      }
-      // Default FCB1 (0x005C) & FCB2 (0x006C) filled with spaces
-      this.page0Ram.fill(0x20, 0x005d, 0x0068);
-      this.page0Ram.fill(0x20, 0x006d, 0x0078);
-      // Populate command line tail at 0x0080 and FCB1/FCB2 when arguments are supplied
-      this.comProgramName = binFile.name.toUpperCase();
-      this.comCommandArgs = comCmdArgs;
-      if (comCmdArgs.length > 0) {
-        const tailStr = ` ${comCmdArgs}`.slice(0, 126);
-        this.page0Ram[0x0080] = tailStr.length;
-        for (let i = 0; i < tailStr.length; i++) {
-          this.page0Ram[0x0081 + i] = tailStr.charCodeAt(i) & 0xff;
-        }
-        this.page0Ram[0x0081 + tailStr.length] = 0x0d;
-        const tokens = comCmdArgs.split(/\s+/).filter(Boolean);
-        if (tokens[0]) this.writeBdosFcbToPage0(0x005c, tokens[0]);
-        if (tokens[1]) this.writeBdosFcbToPage0(0x006c, tokens[1]);
-      } else {
-        this.page0Ram[0x0080] = 0x00;
-        this.page0Ram[0x0081] = 0x0d;
-      }
-      this.bdosDtaAddr = 0x0080;
-      this.bdosHandles.clear();
-      this.bdosNextHandle = 3;
-      this.bdosLastError = 0;
-      this.bdosConsoleLineBuf = '';
-      this.bdosCallStats.clear();
+      this.initDosZeroPage(binFile.name, comCmdArgs);
 
       for (let i = 0; i < maxLen; i++) {
         const addr = loadAddr + i;
@@ -7019,6 +7063,153 @@ export class BasicInterpreter {
           undefined,
           undefined,
           { a: 0, bc: 0, de: 0, hl: 0, pushExtraReturnAddr: 0x0000 }
+        );
+      }
+      return false;
+    }
+
+    if (binFile.isTsr) {
+      // MEMMAN 2.4 .TSR resident driver: allocate a dedicated 16KB mapper segment,
+      // parse optional MST TSR header, load Page 1 (&H4000..&H7FFF) code image, and register in MEMMAN TSR table.
+      const rawLen = Math.min(binFile.payloadLength, 0x4000);
+      const rawPayload = binFile.bytes.subarray(binFile.payloadOffset, binFile.payloadOffset + rawLen);
+      const headerInfo = this.extractMemmanTsrHeaderInfo(rawPayload);
+      const upperFilename = binFile.name.toUpperCase();
+      const stem = upperFilename.replace(/\.[^.]+$/, '').slice(0, 8).trim();
+      const preResolvedName = (headerInfo.detectedName || stem || '').trim().toUpperCase();
+      let tsrSeg: number | null = null;
+      for (const [key, existing] of this.memmanTsrs.entries()) {
+        if (
+          (existing.sourceFile === upperFilename || (preResolvedName && key === preResolvedName)) &&
+          existing.seg >= 4 &&
+          existing.seg < BasicInterpreter.MAPPER_TOTAL_SEGMENTS
+        ) {
+          tsrSeg = existing.seg;
+          break;
+        }
+      }
+      if (tsrSeg === null) {
+        tsrSeg = this.allocateMapperSegment(true);
+      }
+      if (tsrSeg === null) {
+        this.debugLog.error('BLOAD', `MEMMAN TSR "${binFile.name}" の読込失敗: 空きマッパーセグメントがありません`);
+        return false;
+      }
+      // Clear any stale registration for this TSR/segment before wiping the bank and running INIT,
+      // otherwise INIT's CHKTSR self-check falsely sees "already installed" and skips initialization.
+      for (const [key, existing] of Array.from(this.memmanTsrs.entries())) {
+        if (
+          existing.sourceFile === upperFilename ||
+          existing.seg === tsrSeg ||
+          (preResolvedName && key === preResolvedName)
+        ) {
+          this.memmanTsrs.delete(key);
+        }
+      }
+      this.mapperSegState[tsrSeg] = 1; // System/resident segment (protected from FREALL)
+      let bank = this.mapperExtraBanks.get(tsrSeg);
+      if (!bank) {
+        bank = new Uint8Array(0x4000);
+        this.mapperExtraBanks.set(tsrSeg, bank);
+      } else {
+        bank.fill(0);
+      }
+      const loadOff = Math.max(0, Math.min(0x3fff, headerInfo.loadOffsetInPage1));
+      const codeLen = Math.min(headerInfo.codeImage.length, 0x4000 - loadOff);
+      bank.set(headerInfo.codeImage.subarray(0, codeLen), loadOff);
+
+      const resolvedTsrName = headerInfo.detectedName || stem || `TSR_${tsrSeg}`;
+      // Populate MEMMAN 2.4 Page 1 segment header (&H4000..origStart-1) when code starts past &H4000 (e.g. &H4024)
+      if (loadOff >= 3 && headerInfo.entryAddr >= 0x4000 && headerInfo.entryAddr < 0x8000) {
+        bank[0x0000] = 0xc3; // JP entryAddr
+        bank[0x0001] = headerInfo.entryAddr & 0xff;
+        bank[0x0002] = (headerInfo.entryAddr >> 8) & 0xff;
+      }
+      if (loadOff >= 6) {
+        if (headerInfo.removeAddr >= 0x4000 && headerInfo.removeAddr < 0x8000) {
+          bank[0x0003] = 0xc3; // JP removeAddr
+          bank[0x0004] = headerInfo.removeAddr & 0xff;
+          bank[0x0005] = (headerInfo.removeAddr >> 8) & 0xff;
+        } else {
+          bank[0x0003] = 0xc9; // RET
+        }
+      }
+      if (loadOff >= 14) {
+        const paddedName = resolvedTsrName.padEnd(8, ' ').slice(0, 8);
+        for (let i = 0; i < 8; i++) {
+          bank[0x0006 + i] = paddedName.charCodeAt(i) & 0xff;
+        }
+      }
+
+      const loadPc = (0x4000 + loadOff) & 0xffff;
+      const mstStructInfo = headerInfo.mstStructured
+        ? ` INIT=${hex16(headerInfo.initAddr)}(${headerInfo.initLen}B) REM=${hex16(headerInfo.removeAddr)} RES=${headerInfo.residentLen}B RELOC=${headerInfo.relocCount}`
+        : '';
+      this.debugLog.info(
+        'BLOAD',
+        `MEMMAN .TSR "${binFile.name}"${comCmdArgs ? ` ${comCmdArgs}` : ''}${autoRun ? ',R' : ''} -> Seg ${tsrSeg} Page 1 ${hex16(loadPc)} (${codeLen}B${headerInfo.isMstTsr ? ` / raw ${rawLen}B MST TSR` : ''})`,
+        {
+          pc: headerInfo.entryAddr,
+          detail: `SEG=${tsrSeg} SLOT=${hex8(BasicInterpreter.MAPPER_PRIMARY_SLOT)} MST=${headerInfo.isMstTsr ? '1' : '0'} CODE_OFF=${hex16(headerInfo.codeOffsetInFile)} ENTRY=${hex16(headerInfo.entryAddr)}${mstStructInfo} HDR_NAME=${headerInfo.detectedName ? `"${headerInfo.detectedName}"` : 'なし'} JP=${headerInfo.jpTargets.map((t) => hex16(t)).join(',') || 'なし'}${headerInfo.entryBytesHex ? ` ENTRY_BYTES=[${headerInfo.entryBytesHex}]` : ''} HEAD=[${headerInfo.headHex}]${headerInfo.mstMetaHex ? ` MST_META=[${headerInfo.mstMetaHex}]` : ''}`,
+        }
+      );
+
+      const hasMstInitRoutine =
+        headerInfo.isMstTsr &&
+        headerInfo.mstStructured &&
+        headerInfo.initLen > 0 &&
+        headerInfo.initAddr >= 0x4000 &&
+        headerInfo.initAddr < 0x8000;
+
+      if (!autoRun || (headerInfo.isMstTsr && !hasMstInitRoutine)) {
+        // Passive MST TSR without an init section, or non-,R load: register directly in MEMMAN TSR table
+        const entry = this.registerMemmanTsrEntry(
+          resolvedTsrName,
+          tsrSeg,
+          BasicInterpreter.MAPPER_PRIMARY_SLOT,
+          headerInfo.entryAddr,
+          upperFilename
+        );
+        this.debugLog.info(
+          'BIOS',
+          `MEMMAN TSR "${binFile.name}" を登録: "${entry.name}" (Seg=${entry.seg}, Slot=${hex8(entry.slot)}, Entry=${hex16(entry.addr)})`
+        );
+      } else {
+        this.primarySlotReg = 0xff;
+        this.mapperRegs[0] = 3;
+        this.mapperRegs[1] = tsrSeg;
+        this.mapperRegs[2] = 1;
+        this.mapperRegs[3] = 0;
+        this.initDosZeroPage(binFile.name, comCmdArgs);
+        this.ram.fill(0xc9, 0xfd9a, 0xfda4);
+        this.comProgramRunning = true;
+        this.pendingTsrInstall = {
+          seg: tsrSeg,
+          slot: BasicInterpreter.MAPPER_PRIMARY_SLOT,
+          entryAddr: headerInfo.entryAddr,
+          filename: upperFilename,
+          headerName: headerInfo.detectedName,
+          registeredNames: [],
+        };
+        const runAddr = hasMstInitRoutine ? headerInfo.initAddr : headerInfo.entryAddr;
+        const runLabel = hasMstInitRoutine ? `TSR INIT "${binFile.name}"` : `TSR "${binFile.name}"`;
+        this.runZ80Routine(
+          runAddr,
+          0,
+          runLabel,
+          'stmt',
+          undefined,
+          2,
+          0,
+          undefined,
+          undefined,
+          {
+            a: tsrSeg,
+            bc: (BasicInterpreter.MAPPER_PRIMARY_SLOT << 8) | tsrSeg,
+            de: 0x0240,
+            hl: 0x0080,
+            pushExtraReturnAddr: hasMstInitRoutine ? undefined : 0x0000,
+          }
         );
       }
       return false;
@@ -7085,6 +7276,473 @@ export class BasicInterpreter {
       this.runZ80Routine(execAddr, 0, `BLOAD "${binFile.name}"`, 'stmt');
     }
     return false;
+  }
+
+  private initDosZeroPage(programName: string, comCmdArgs: string): void {
+    // Initialize zero page (0x0000..0x00FF) in Page 0 RAM
+    this.page0Ram.fill(0, 0x0000, 0x0100);
+    // 0x0000: JP 0x0000 (warm boot -> intercepted as program exit)
+    this.page0Ram[0x0000] = 0xc3;
+    this.page0Ram[0x0001] = 0x00;
+    this.page0Ram[0x0002] = 0x00;
+    // 0x0005: JP 0xF100 (BDOS entry intercepted at 0x0005 & 0xF100; (0x0006) = 0xF100 reports TPA top)
+    this.page0Ram[0x0005] = 0xc3;
+    this.page0Ram[0x0006] = 0x00;
+    this.page0Ram[0x0007] = 0xf1;
+    // MSX-DOS Page 0 inter-slot BIOS vectors (intercepted by handleSystemCall when comProgramRunning)
+    for (const vec of [0x000c, 0x0014, 0x001c, 0x0024, 0x0030, 0x0038]) {
+      this.page0Ram[vec] = 0xc3;
+      this.page0Ram[vec + 1] = vec & 0xff;
+      this.page0Ram[vec + 2] = (vec >> 8) & 0xff;
+    }
+    // Default FCB1 (0x005C) & FCB2 (0x006C) filled with spaces
+    this.page0Ram.fill(0x20, 0x005d, 0x0068);
+    this.page0Ram.fill(0x20, 0x006d, 0x0078);
+    // Populate command line tail at 0x0080 and FCB1/FCB2 when arguments are supplied
+    this.comProgramName = programName.toUpperCase();
+    this.comCommandArgs = comCmdArgs;
+    if (comCmdArgs.length > 0) {
+      const tailStr = ` ${comCmdArgs}`.slice(0, 126);
+      this.page0Ram[0x0080] = tailStr.length;
+      for (let i = 0; i < tailStr.length; i++) {
+        this.page0Ram[0x0081 + i] = tailStr.charCodeAt(i) & 0xff;
+      }
+      this.page0Ram[0x0081 + tailStr.length] = 0x0d;
+      const tokens = comCmdArgs.split(/\s+/).filter(Boolean);
+      if (tokens[0]) this.writeBdosFcbToPage0(0x005c, tokens[0]);
+      if (tokens[1]) this.writeBdosFcbToPage0(0x006c, tokens[1]);
+    } else {
+      this.page0Ram[0x0080] = 0x00;
+      this.page0Ram[0x0081] = 0x0d;
+    }
+    this.bdosDtaAddr = 0x0080;
+    this.bdosHandles.clear();
+    this.bdosNextHandle = 3;
+    this.bdosLastError = 0;
+    this.bdosRedirState = 0;
+    this.bdosEnvVars.clear();
+    this.bdosConsoleLineBuf = '';
+    this.bdosCallStats.clear();
+    this.ensureMapperJumpTables();
+  }
+
+  private tryReadPrintableTsrId(bytes: Uint8Array, offset: number): string | null {
+    if (offset < 0 || offset + 8 > bytes.length) return null;
+    let chars = '';
+    let alphaCount = 0;
+    for (let i = 0; i < 8; i++) {
+      const b = bytes[offset + i];
+      if (b < 0x20 || b > 0x7e) return null;
+      if ((b >= 0x41 && b <= 0x5a) || (b >= 0x61 && b <= 0x7a)) {
+        alphaCount++;
+      }
+      chars += String.fromCharCode(b);
+    }
+    const trimmed = chars.trim().toUpperCase();
+    if (trimmed.length < 2 || alphaCount < 2) return null;
+    if (!/^[A-Z0-9][A-Z0-9 _.-]*$/.test(trimmed)) return null;
+    return trimmed;
+  }
+
+  private extractMemmanTsrHeaderInfo(payload: Uint8Array): {
+    isMstTsr: boolean;
+    mstStructured: boolean;
+    codeImage: Uint8Array;
+    loadOffsetInPage1: number;
+    entryAddr: number;
+    initAddr: number;
+    removeAddr: number;
+    residentLen: number;
+    initLen: number;
+    relocCount: number;
+    codeOffsetInFile: number;
+    jpTargets: number[];
+    detectedName: string | null;
+    headHex: string;
+    mstMetaHex: string;
+    entryBytesHex: string;
+  } {
+    const headLen = Math.min(24, payload.length);
+    const headHexParts: string[] = [];
+    for (let i = 0; i < headLen; i++) {
+      headHexParts.push(payload[i].toString(16).toUpperCase().padStart(2, '0'));
+    }
+
+    const formatHexSlice = (buf: Uint8Array, start: number, maxLen: number): string => {
+      if (start < 0 || start >= buf.length) return '';
+      const end = Math.min(buf.length, start + maxLen);
+      const parts: string[] = [];
+      for (let i = start; i < end; i++) {
+        parts.push(buf[i].toString(16).toUpperCase().padStart(2, '0'));
+      }
+      return parts.join(' ');
+    };
+
+    const collectJpTargets = (buf: Uint8Array): number[] => {
+      const targets: number[] = [];
+      let off = 0;
+      while (off + 2 < buf.length && buf[off] === 0xc3 && targets.length < 16) {
+        const target = buf[off + 1] | (buf[off + 2] << 8);
+        if (target < 0x4000 || target >= 0x8000) break;
+        targets.push(target);
+        off += 3;
+      }
+      return targets;
+    };
+
+    // Detect MEMMAN 2.4 MST TSR file header: starts with "MST TSR" (or ASCII TSR banner) terminated by 0x1A (Ctrl-Z)
+    let eofIdx = -1;
+    const scanEofLimit = Math.min(payload.length, 128);
+    for (let i = 0; i < scanEofLimit; i++) {
+      if (payload[i] === 0x1a) {
+        eofIdx = i;
+        break;
+      }
+    }
+    let isMstTsr = false;
+    let headerPrefixText = '';
+    if (eofIdx >= 7) {
+      let printable = true;
+      for (let i = 0; i < eofIdx; i++) {
+        const b = payload[i];
+        if (!((b >= 0x20 && b <= 0x7e) || b === 0x0d || b === 0x0a || b === 0x09)) {
+          printable = false;
+          break;
+        }
+        headerPrefixText += String.fromCharCode(b);
+      }
+      if (printable && /MST\s+TSR|MEMMAN\s+TSR/i.test(headerPrefixText)) {
+        isMstTsr = true;
+      }
+    }
+
+    if (isMstTsr) {
+      const afterEof = eofIdx + 1;
+      const metaDumpEnd = Math.min(payload.length, afterEof + 48);
+      const mstMetaParts: string[] = [];
+      for (let i = afterEof; i < metaDumpEnd; i++) {
+        mstMetaParts.push(payload[i].toString(16).toUpperCase().padStart(2, '0'));
+      }
+
+      // Extract TSR name from text header line 2 (e.g. "FH GIOS 2.1 " -> first 8 chars "FH GIOS ")
+      let detectedName: string | null = null;
+      const lines = headerPrefixText
+        .split(/\r?\n/)
+        .map((s) => s.trim())
+        .filter((s) => s.length > 0);
+      if (lines.length >= 2) {
+        const nameCand = lines[1].slice(0, 8).trim().toUpperCase();
+        if (nameCand.length >= 2 && /^[A-Z0-9][A-Z0-9 _.-]*$/.test(nameCand)) {
+          detectedName = nameCand;
+        }
+      }
+
+      // 1) Parse MEMMAN 2.4 MST TSR structured 16-byte binary header + relocation table right after 0x1A:
+      //    +0x00: u16 flags/version (e.g. 0x0003)
+      //    +0x02: u16 origStart     (resident base address in Page 1, e.g. 0x4024)
+      //    +0x04: u16 initAddr      (resident end / install init routine start, e.g. 0x4260)
+      //    +0x06: u16 removeAddr    (TSR remove/kill routine address, e.g. 0x4024)
+      //    +0x08: u16 entryAddr     (TSR call/service entry address, e.g. 0x4042)
+      //    +0x0A: u16 residentLen   (bytes of resident code = initAddr - origStart)
+      //    +0x0C: u16 initLen       (bytes of install/init code following resident code)
+      //    +0x0E: u16 relocLen      (byte length of relocation block; in MST TSR this often includes the 2-byte length word itself, so code starts at +0x0E+relocLen rather than +0x10+relocLen)
+      //    +0x10..codeOffset-1:     relocation table (LE16 Page 1 operand addresses)
+      //    codeOffset..:            resident code (residentLen B) + init code (initLen B)
+      if (afterEof + 16 <= payload.length) {
+        const readU16 = (off: number): number => payload[off] | (payload[off + 1] << 8);
+        const origStart = readU16(afterEof + 2);
+        const initAddr = readU16(afterEof + 4);
+        const removeAddr = readU16(afterEof + 6);
+        const rawEntryAddr = readU16(afterEof + 8);
+        const residentLen = readU16(afterEof + 10);
+        const initLen = readU16(afterEof + 12);
+        const relocLen = readU16(afterEof + 14);
+        const totalCodeLen = residentLen + initLen;
+
+        const scoreRelocCandidate = (candCodeOffset: number, relocBytes: number): number => {
+          if (candCodeOffset < afterEof + 16 || candCodeOffset + totalCodeLen > payload.length) return -1;
+          const count = relocBytes >> 1;
+          if (count <= 0) return 0;
+          let score = 0;
+          for (let i = 0; i < count; i++) {
+            const relocAddr = readU16(afterEof + 16 + i * 2);
+            if (relocAddr < origStart || relocAddr + 2 > origStart + totalCodeLen) continue;
+            const target = readU16(candCodeOffset + (relocAddr - origStart));
+            if (target >= origStart && target <= origStart + totalCodeLen) {
+              score += 3;
+            } else if (target >= 0x4000 && target < 0x8000) {
+              score += 1;
+            }
+          }
+          return score;
+        };
+
+        let codeOffset = afterEof + 16 + relocLen;
+        let relocCount = relocLen >> 1;
+        if ((relocLen & 1) === 0 && relocLen >= 2) {
+          const candInclusive = afterEof + 14 + relocLen; // relocLen includes its own 2-byte field
+          const candExclusive = afterEof + 16 + relocLen; // relocLen counts only table bytes after +0x0E
+          const scoreInc = scoreRelocCandidate(candInclusive, relocLen - 2);
+          const scoreExc = scoreRelocCandidate(candExclusive, relocLen);
+          if (scoreInc >= 0 && (scoreExc < 0 || scoreInc >= scoreExc)) {
+            codeOffset = candInclusive;
+            relocCount = (relocLen - 2) >> 1;
+          }
+        }
+
+        const entryAddr =
+          rawEntryAddr >= origStart && rawEntryAddr < origStart + residentLen
+            ? rawEntryAddr
+            : origStart;
+        const validOrig = origStart >= 0x4000 && origStart < 0x8000;
+        const validSizes =
+          residentLen > 0 &&
+          origStart + totalCodeLen <= 0x8000 &&
+          (relocLen & 1) === 0 &&
+          codeOffset + totalCodeLen <= payload.length;
+        const validEntry =
+          rawEntryAddr === 0 || (rawEntryAddr >= origStart && rawEntryAddr < origStart + residentLen);
+        const validInit =
+          initLen === 0 ||
+          (initAddr >= origStart && initAddr < origStart + totalCodeLen);
+
+        if (validOrig && validSizes && validEntry && validInit) {
+          // Load at origStart directly so relocation delta is 0 (all absolute Page 1 addresses remain exact).
+          const codeImage = payload.subarray(codeOffset, codeOffset + totalCodeLen);
+          const entryOffInImage = entryAddr - origStart;
+          return {
+            isMstTsr: true,
+            mstStructured: true,
+            codeImage,
+            loadOffsetInPage1: origStart - 0x4000,
+            entryAddr,
+            initAddr: initLen > 0 ? initAddr : 0,
+            removeAddr: removeAddr >= origStart && removeAddr < origStart + residentLen ? removeAddr : 0,
+            residentLen,
+            initLen,
+            relocCount,
+            codeOffsetInFile: codeOffset,
+            jpTargets: collectJpTargets(codeImage.subarray(entryOffInImage)),
+            detectedName,
+            headHex: headHexParts.join(' '),
+            mstMetaHex: mstMetaParts.join(' '),
+            entryBytesHex: formatHexSlice(codeImage, entryOffInImage, 16),
+          };
+        }
+      }
+
+      // 2) Check for embedded MSX BSAVE header (0xFE) within 16 bytes after 0x1A
+      const bsaveLimit = Math.min(payload.length - 8, afterEof + 16);
+      for (let p = afterEof; p <= bsaveLimit; p++) {
+        if (payload[p] === 0xfe) {
+          const start = payload[p + 1] | (payload[p + 2] << 8);
+          const end = payload[p + 3] | (payload[p + 4] << 8);
+          const exec = payload[p + 5] | (payload[p + 6] << 8);
+          if (start >= 0x4000 && start < 0x8000 && end >= start && end < 0x8000) {
+            const imgLen = Math.min(payload.length - (p + 7), end - start + 1);
+            const codeImage = payload.subarray(p + 7, p + 7 + imgLen);
+            const entryAddr = exec >= 0x4000 && exec < 0x8000 ? exec : start;
+            return {
+              isMstTsr: true,
+              mstStructured: false,
+              codeImage,
+              loadOffsetInPage1: start - 0x4000,
+              entryAddr,
+              initAddr: 0,
+              removeAddr: 0,
+              residentLen: codeImage.length,
+              initLen: 0,
+              relocCount: 0,
+              codeOffsetInFile: p + 7,
+              jpTargets: collectJpTargets(codeImage),
+              detectedName,
+              headHex: headHexParts.join(' '),
+              mstMetaHex: mstMetaParts.join(' '),
+              entryBytesHex: formatHexSlice(codeImage, Math.max(0, entryAddr - start), 16),
+            };
+          }
+        }
+      }
+
+      // 3) Scan up to 64 bytes after 0x1A for a Page 1 (&H4000) JP jump table (0xC3 lo hi)
+      const jpScanLimit = Math.min(payload.length - 3, afterEof + 64);
+      let bestOffset = -1;
+      let bestJpCount = 0;
+      for (let p = afterEof; p <= jpScanLimit; p++) {
+        if (payload[p] !== 0xc3) continue;
+        const remaining = payload.length - p;
+        const maxAddr = Math.min(0x8000, 0x4000 + remaining);
+        let count = 0;
+        let q = p;
+        while (q + 2 < payload.length && payload[q] === 0xc3 && count < 16) {
+          const target = payload[q + 1] | (payload[q + 2] << 8);
+          if (target <= 0x4000 || target >= maxAddr) break;
+          count++;
+          q += 3;
+        }
+        if (count >= 2 && count > bestJpCount) {
+          bestJpCount = count;
+          bestOffset = p;
+          break;
+        }
+        if (count === 1 && bestOffset < 0) {
+          bestOffset = p;
+          bestJpCount = 1;
+        }
+      }
+
+      // 4) Fallback: skip 2-byte MST TSR binary header (e.g. 03 00) if present, else start right after 0x1A
+      let codeOffset = bestOffset;
+      if (codeOffset < 0) {
+        if (afterEof + 2 < payload.length && payload[afterEof] <= 0x0f && payload[afterEof + 1] === 0x00) {
+          codeOffset = afterEof + 2;
+        } else {
+          codeOffset = afterEof;
+        }
+      }
+
+      // If an explicit 8-byte ASCII TSR ID sits between afterEof and codeOffset, prefer it
+      if (!detectedName && codeOffset - afterEof >= 8) {
+        for (let p = afterEof; p + 8 <= codeOffset; p++) {
+          const id = this.tryReadPrintableTsrId(payload, p);
+          if (id) {
+            detectedName = id;
+            break;
+          }
+        }
+      }
+
+      const codeImage = payload.subarray(codeOffset);
+      return {
+        isMstTsr: true,
+        mstStructured: false,
+        codeImage,
+        loadOffsetInPage1: 0,
+        entryAddr: 0x4000,
+        initAddr: 0,
+        removeAddr: 0,
+        residentLen: codeImage.length,
+        initLen: 0,
+        relocCount: 0,
+        codeOffsetInFile: codeOffset,
+        jpTargets: collectJpTargets(codeImage),
+        detectedName,
+        headHex: headHexParts.join(' '),
+        mstMetaHex: mstMetaParts.join(' '),
+        entryBytesHex: formatHexSlice(codeImage, 0, 16),
+      };
+    }
+
+    const jpTargets = collectJpTargets(payload);
+    const off = jpTargets.length * 3;
+    const candidateOffsets: number[] = [];
+    if (off > 0) candidateOffsets.push(off);
+    for (const fixed of [0x0003, 0x0006, 0x0009, 0x000c, 0x0010, 0x0012, 0x0018]) {
+      if (!candidateOffsets.includes(fixed)) candidateOffsets.push(fixed);
+    }
+    let detectedName: string | null = null;
+    for (const cand of candidateOffsets) {
+      const id = this.tryReadPrintableTsrId(payload, cand);
+      if (id) {
+        detectedName = id;
+        break;
+      }
+    }
+    return {
+      isMstTsr: false,
+      mstStructured: false,
+      codeImage: payload,
+      loadOffsetInPage1: 0,
+      entryAddr: 0x4000,
+      initAddr: 0,
+      removeAddr: 0,
+      residentLen: payload.length,
+      initLen: 0,
+      relocCount: 0,
+      codeOffsetInFile: 0,
+      jpTargets,
+      detectedName,
+      headHex: headHexParts.join(' '),
+      mstMetaHex: '',
+      entryBytesHex: formatHexSlice(payload, 0, 16),
+    };
+  }
+
+  private registerMemmanTsrEntry(
+    name: string,
+    seg: number,
+    slot: number,
+    addr: number,
+    sourceFile?: string
+  ): { id: number; name: string; seg: number; slot: number; addr: number; sourceFile?: string } {
+    const key = name.trim().toUpperCase() || `TSR_${this.memmanNextTsrId}`;
+    const resolvedSeg = seg & BasicInterpreter.MAPPER_SEG_MASK;
+    if (resolvedSeg >= 4 && resolvedSeg < BasicInterpreter.MAPPER_TOTAL_SEGMENTS) {
+      this.mapperSegState[resolvedSeg] = 1;
+      if (!this.mapperExtraBanks.has(resolvedSeg)) {
+        this.mapperExtraBanks.set(resolvedSeg, new Uint8Array(0x4000));
+      }
+      this.syncMapperVarTable();
+    }
+    const existing = this.memmanTsrs.get(key);
+    const id = resolvedSeg >= 4 ? resolvedSeg : existing ? existing.id : this.memmanNextTsrId++;
+    const entry = {
+      id,
+      name: key,
+      seg: resolvedSeg,
+      slot: slot & 0xff,
+      addr: addr & 0xffff,
+      sourceFile: sourceFile ?? existing?.sourceFile,
+    };
+    this.memmanTsrs.set(key, entry);
+    return entry;
+  }
+
+  private finalizePendingTsrInstall(tsr: {
+    seg: number;
+    slot: number;
+    entryAddr: number;
+    filename: string;
+    headerName: string | null;
+    registeredNames: string[];
+  }): void {
+    this.mapperRegs[1] = 2;
+    if (tsr.registeredNames.length > 0) {
+      for (const name of tsr.registeredNames) {
+        const entry = this.memmanTsrs.get(name);
+        if (entry) {
+          entry.sourceFile = tsr.filename;
+          if (entry.seg >= 4 && entry.seg < BasicInterpreter.MAPPER_TOTAL_SEGMENTS) {
+            this.mapperSegState[entry.seg] = 1;
+          }
+        }
+      }
+      this.syncMapperVarTable();
+      this.debugLog.info(
+        'BIOS',
+        `MEMMAN TSR "${tsr.filename}" 初期化完了 (登録済み: ${tsr.registeredNames.join(', ')}, Seg=${tsr.seg})`
+      );
+      return;
+    }
+
+    // TSR init returned without calling INSTSR directly — prefer header ID, then (HL) in TSR segment, then filename stem
+    let autoName: string | null = tsr.headerName;
+    if (!autoName) {
+      const bank = this.mapperExtraBanks.get(tsr.seg);
+      const hl = this.z80.hl & 0xffff;
+      if (bank && hl >= 0x4000 && hl <= 0x7ff8) {
+        autoName = this.tryReadPrintableTsrId(bank, hl - 0x4000);
+      }
+    }
+    if (!autoName) {
+      autoName = tsr.filename.replace(/\.[^.]+$/, '').slice(0, 8).trim() || `TSR_${tsr.seg}`;
+    }
+    const resolvedEntry = tsr.entryAddr >= 0x4000 && tsr.entryAddr < 0x8000 ? tsr.entryAddr : 0x4000;
+    const entry = this.registerMemmanTsrEntry(autoName, tsr.seg, tsr.slot, resolvedEntry, tsr.filename);
+    this.debugLog.info(
+      'BIOS',
+      `MEMMAN TSR "${tsr.filename}" を自動登録: "${entry.name}" (Seg=${entry.seg}, Slot=${hex8(entry.slot)}, Entry=${hex16(entry.addr)})`
+    );
   }
 
   private execBsave(rest: string): void {
@@ -7178,7 +7836,7 @@ export class BasicInterpreter {
   }
 
   private readMapperSegment(seg: number, offset: number): number {
-    const s = seg & 0x0f;
+    const s = seg & BasicInterpreter.MAPPER_SEG_MASK;
     if (s === 0) return this.ram[0xc000 + offset];
     if (s === 1) return this.ram[0x8000 + offset];
     if (s === 2) return this.page1Ram[offset];
@@ -7188,7 +7846,7 @@ export class BasicInterpreter {
   }
 
   private writeMapperSegment(seg: number, offset: number, val: number): void {
-    const s = seg & 0x0f;
+    const s = seg & BasicInterpreter.MAPPER_SEG_MASK;
     if (s === 0) {
       this.ram[0xc000 + offset] = val;
       return;
@@ -7211,6 +7869,122 @@ export class BasicInterpreter {
       this.mapperExtraBanks.set(s, bank);
     }
     bank[offset] = val;
+  }
+
+  private resetMapperAllocator(): void {
+    this.mapperSegState.fill(0);
+    // Segments 0..3 are system/TPA RAM (Pages 3, 2, 1, 0)
+    this.mapperSegState[0] = 1;
+    this.mapperSegState[1] = 1;
+    this.mapperSegState[2] = 1;
+    this.mapperSegState[3] = 1;
+    this.memmanPage3PoolPtr = BasicInterpreter.MEMMAN_PAGE3_POOL_START;
+    this.memmanPage3OverflowPtr = BasicInterpreter.MEMMAN_PAGE3_OVERFLOW_START;
+    this.ensureMapperJumpTables();
+  }
+
+  private allocateMemmanPage3Ram(size: number): number | null {
+    const req = Math.max(1, size & 0xffff);
+    if (this.memmanPage3PoolPtr + req <= BasicInterpreter.MEMMAN_PAGE3_POOL_END) {
+      const addr = this.memmanPage3PoolPtr;
+      this.memmanPage3PoolPtr += req;
+      this.ram.fill(0, addr, addr + req);
+      return addr;
+    }
+    if (this.memmanPage3OverflowPtr + req <= BasicInterpreter.MEMMAN_PAGE3_OVERFLOW_END) {
+      const addr = this.memmanPage3OverflowPtr;
+      this.memmanPage3OverflowPtr += req;
+      this.ram.fill(0, addr, addr + req);
+      return addr;
+    }
+    return null;
+  }
+
+  private ensureMapperJumpTables(): void {
+    // Populate 16-entry MSX-DOS2 / MEMMAN mapper jump table in Page 3 RAM (&HF2B0..&HF2DF)
+    for (let i = 0; i < 16; i++) {
+      const entryAddr = BasicInterpreter.MAPPER_JUMP_TABLE_ADDR + i * 3;
+      this.ram[entryAddr] = 0xc3; // JP entryAddr (intercepted by handleSystemCall)
+      this.ram[entryAddr + 1] = entryAddr & 0xff;
+      this.ram[entryAddr + 2] = (entryAddr >> 8) & 0xff;
+    }
+    // Populate MEMMAN 2.4 fast-call / direct entry stubs in Page 3 RAM
+    // (B=6 &HF2E0, B=8 &HF2E3, B=3 &HF2F4, B=1 &HF2F7, B=2 &HF2FA)
+    for (const stubAddr of [
+      BasicInterpreter.MEMMAN_FAST_CALL_ADDR,
+      BasicInterpreter.MEMMAN_FAST_CALL_8_ADDR,
+      BasicInterpreter.MEMMAN_FAST_CALL_3_ADDR,
+      BasicInterpreter.MEMMAN_FAST_CALL_1_ADDR,
+      BasicInterpreter.MEMMAN_FAST_CALL_2_ADDR,
+    ]) {
+      this.ram[stubAddr] = 0xc3; // JP stubAddr (intercepted by handleSystemCall)
+      this.ram[stubAddr + 1] = stubAddr & 0xff;
+      this.ram[stubAddr + 2] = (stubAddr >> 8) & 0xff;
+    }
+    this.syncMapperVarTable();
+  }
+
+  private getFreeMapperSegmentCount(): number {
+    let free = 0;
+    for (let i = 4; i < BasicInterpreter.MAPPER_TOTAL_SEGMENTS; i++) {
+      if (this.mapperSegState[i] === 0) free++;
+    }
+    return free;
+  }
+
+  private syncMapperVarTable(): void {
+    let free = 0;
+    let sys = 0;
+    let user = 0;
+    for (let i = 0; i < BasicInterpreter.MAPPER_TOTAL_SEGMENTS; i++) {
+      const st = this.mapperSegState[i];
+      if (st === 0) free++;
+      else if (st === 1) sys++;
+      else user++;
+    }
+    const base = BasicInterpreter.MAPPER_VAR_TABLE_ADDR;
+    this.ram[base + 0] = BasicInterpreter.MAPPER_PRIMARY_SLOT; // Primary mapper slot (Slot 3)
+    this.ram[base + 1] = BasicInterpreter.MAPPER_TOTAL_SEGMENTS; // Total 16KB segments (32 = 512KB)
+    this.ram[base + 2] = free; // Number of free segments
+    this.ram[base + 3] = sys; // Number of system segments
+    this.ram[base + 4] = user; // Number of user segments
+    this.ram[base + 5] = 0x00;
+    this.ram[base + 6] = 0x00;
+    this.ram[base + 7] = 0x00;
+    this.ram[base + 8] = 0x00; // End-of-table terminator
+  }
+
+  private allocateMapperSegment(isSystem: boolean): number | null {
+    for (let i = 4; i < BasicInterpreter.MAPPER_TOTAL_SEGMENTS; i++) {
+      if (this.mapperSegState[i] === 0) {
+        this.mapperSegState[i] = isSystem ? 1 : 2;
+        if (!this.mapperExtraBanks.has(i)) {
+          this.mapperExtraBanks.set(i, new Uint8Array(0x4000));
+        }
+        this.syncMapperVarTable();
+        return i;
+      }
+    }
+    return null;
+  }
+
+  private freeMapperSegment(seg: number): boolean {
+    const s = seg & 0xff;
+    if (s < 4 || s >= BasicInterpreter.MAPPER_TOTAL_SEGMENTS || this.mapperSegState[s] === 0) {
+      return false;
+    }
+    this.mapperSegState[s] = 0;
+    this.syncMapperVarTable();
+    return true;
+  }
+
+  private freeAllUserMapperSegments(): void {
+    for (let i = 4; i < BasicInterpreter.MAPPER_TOTAL_SEGMENTS; i++) {
+      if (this.mapperSegState[i] === 2) {
+        this.mapperSegState[i] = 0;
+      }
+    }
+    this.syncMapperVarTable();
   }
 
   private isCartRomAddr(addr: number): boolean {
@@ -7283,7 +8057,7 @@ export class BasicInterpreter {
       const p1Slot = (this.primarySlotReg >> 2) & 0x03;
       if (p1Slot === 3) {
         this.writeMapperSegment(this.mapperRegs[1], a - 0x4000, v);
-        if (this.page1RamBloaded && (this.mapperRegs[1] & 0x0f) === 2) {
+        if (this.page1RamBloaded && (this.mapperRegs[1] & BasicInterpreter.MAPPER_SEG_MASK) === 2) {
           this.ram[a] = v;
         }
       } else if (p1Slot === 0 && this.page1RamBloaded) {
@@ -7397,8 +8171,8 @@ export class BasicInterpreter {
       case 0xfd:
       case 0xfe:
       case 0xff:
-        // MSX2 Memory Mapper (256KB = 16 segments; upper 4 bits read back as 1)
-        return 0xf0 | (this.mapperRegs[p - 0xfc] & 0x0f);
+        // MSX2 Memory Mapper (512KB = 32 segments; unused upper 3 bits read back as 1)
+        return 0xe0 | (this.mapperRegs[p - 0xfc] & BasicInterpreter.MAPPER_SEG_MASK);
       default:
         this.debugLog.warn('IO', `未対応 I/O ポート読込: ${hex8(p)} (0xFFを返却)`, {
           pc: this.z80.pc,
@@ -7628,8 +8402,8 @@ export class BasicInterpreter {
       case 0xfd:
       case 0xfe:
       case 0xff:
-        // MSX2 Memory Mapper: select 16KB RAM segment (0..15) for Page 0..3
-        this.mapperRegs[p - 0xfc] = v & 0x0f;
+        // MSX2 Memory Mapper: select 16KB RAM segment (0..31) for Page 0..3
+        this.mapperRegs[p - 0xfc] = v & BasicInterpreter.MAPPER_SEG_MASK;
         break;
       default:
         this.debugLog.warn('IO', `未対応 I/O ポート書込: ${hex8(p)} <- ${hex8(v)}`, {
@@ -8267,6 +9041,17 @@ export class BasicInterpreter {
         cpu.de = 713; // total clusters (720KB)
         cpu.hl = 500; // free clusters
         return 'handled';
+      case 0x1c: // WRPROT (CP/M write-protect disk / MSX-DOS reserved no-op)
+        cpu.a = 0x00;
+        cpu.hl = 0x0000;
+        return 'handled';
+      case 0x1d: // GETRO (CP/M get read-only drive vector)
+        cpu.a = 0x00;
+        cpu.hl = 0x0000;
+        return 'handled';
+      case 0x20: // USER (CP/M get/set user number)
+        cpu.a = 0x00;
+        return 'handled';
       case 0x21: { // RDRND: DE = FCB -> read 128B random record to DTA
         const fcb = cpu.de & 0xffff;
         const { full } = this.readFcbPattern(cpu, fcb);
@@ -8725,28 +9510,61 @@ export class BasicInterpreter {
         const key = this.readBdosAsciiz(cpu, cpu.hl & 0xffff, 64).toUpperCase();
         const dst = cpu.de & 0xffff;
         const maxBytes = Math.max(1, cpu.b & 0xff);
-        let val = '';
-        if (key === 'PARAMETERS') val = this.comCommandArgs;
-        else if (key === 'PROGRAM') val = `A:\\${this.comProgramName}`;
-        else if (key === 'PATH') val = 'A:\\';
-        else if (key === 'SHELL') val = 'A:\\COMMAND2.COM';
+        let val = this.bdosEnvVars.get(key) ?? '';
+        if (!val) {
+          if (key === 'PARAMETERS') val = this.comCommandArgs;
+          else if (key === 'PROGRAM') val = `A:\\${this.comProgramName}`;
+          else if (key === 'PATH') val = 'A:\\';
+          else if (key === 'SHELL') val = 'A:\\COMMAND2.COM';
+        }
         const n = Math.min(val.length, maxBytes - 1);
         for (let i = 0; i < n; i++) cpu.write8((dst + i) & 0xffff, val.charCodeAt(i) & 0xff);
         cpu.write8((dst + n) & 0xffff, 0x00);
         cpu.a = 0x00;
         return 'handled';
       }
-      case 0x6c: // SENV: set environment item
+      case 0x6c: { // SENV: HL = name ASCIIZ, DE = value ASCIIZ (empty deletes)
+        const key = this.readBdosAsciiz(cpu, cpu.hl & 0xffff, 64).toUpperCase();
+        const val = this.readBdosAsciiz(cpu, cpu.de & 0xffff, 255);
+        if (key.length > 0) {
+          if (val.length === 0) this.bdosEnvVars.delete(key);
+          else this.bdosEnvVars.set(key, val);
+        }
         cpu.a = 0x00;
         return 'handled';
-      case 0x6d: // FENV: find environment item
-        cpu.write8(cpu.de & 0xffff, 0x00);
+      }
+      case 0x6d: { // FENV: DE = 1-based item index, HL = name buffer, B = buffer size
+        const idx = (cpu.de & 0xffff) - 1;
+        const keys = ['PROGRAM', 'PARAMETERS', 'PATH', 'SHELL', ...this.bdosEnvVars.keys()];
+        const dst = cpu.hl & 0xffff;
+        const maxBytes = Math.max(1, cpu.b & 0xff);
+        if (idx >= 0 && idx < keys.length) {
+          const name = keys[idx];
+          const n = Math.min(name.length, maxBytes - 1);
+          for (let i = 0; i < n; i++) cpu.write8((dst + i) & 0xffff, name.charCodeAt(i) & 0xff);
+          cpu.write8((dst + n) & 0xffff, 0x00);
+        } else {
+          cpu.write8(dst, 0x00);
+        }
+        cpu.a = 0x00;
+        return 'handled';
+      }
+      case 0x6e: // DISKCHK: A=0 get disk check status -> B=0, A=1 set
+        if ((cpu.a & 0xff) === 0) cpu.b = 0x00;
         cpu.a = 0x00;
         return 'handled';
       case 0x6f: // DOSVER -> A = 0, BC = MSX-DOS 2.20 kernel, DE = MSX-DOS2.SYS 2.20
         cpu.a = 0x00;
         cpu.bc = 0x0220;
         cpu.de = 0x0220;
+        return 'handled';
+      case 0x70: // REDIR: A=0 get redirection state -> B (bit0=CON IN, bit1=CON OUT), A=1 set from B
+        if ((cpu.a & 0xff) === 1) {
+          this.bdosRedirState = cpu.b & 0x03;
+        } else {
+          cpu.b = this.bdosRedirState & 0x03;
+        }
+        cpu.a = 0x00;
         return 'handled';
       default:
         this.bdosLastError = 0xdc;
@@ -9314,9 +10132,14 @@ export class BasicInterpreter {
     // MSX-DOS .COM warm boot at &H0000 terminates cleanly back to host
     if (this.comProgramRunning && a16 === 0x0000) {
       this.flushBdosConsoleLog();
+      const sp = cpu.sp & 0xffff;
+      const stk0 = cpu.read16(sp);
+      const stk1 = cpu.read16((sp + 2) & 0xffff);
+      const stk2 = cpu.read16((sp + 4) & 0xffff);
       this.debugLog.info('BIOS', 'MSX-DOS .COM ウォームブート (&H0000) でプログラム終了', {
         pc: 0x0000,
         step: cpu.stepCount,
+        detail: `A=${hex8(cpu.a)} BC=${hex16(cpu.bc)} DE=${hex16(cpu.de)} HL=${hex16(cpu.hl)} SP=${hex16(sp)} STK=[${hex16(stk0)},${hex16(stk1)},${hex16(stk2)}]`,
       });
       this.comProgramRunning = false;
       return 'return_to_host';
@@ -9340,11 +10163,28 @@ export class BasicInterpreter {
       this.hCmdReturnedUnhandled = true;
       return 'return_to_host';
     }
-    // Return trampoline for CALSLT/CALLF into Page 0/1/2 RAM: restore previous slot configuration
+    // Return trampoline for CALSLT/CALLF/CAL_SEG/CALTSR into Page 0/1/2 RAM: restore previous slot & mapper configuration
     if (a16 === 0xfffc && this.interSlotReturnStack.length > 0) {
       const saved = this.interSlotReturnStack.pop()!;
       this.primarySlotReg = saved.prevPrimary;
       this.secondarySlotRegs[saved.primary] = saved.prevSec;
+      if (saved.prevMapperPage !== undefined && saved.prevMapperSeg !== undefined) {
+        this.mapperRegs[saved.prevMapperPage] = saved.prevMapperSeg;
+      }
+      if (saved.fastCaltsrLog) {
+        const info = saved.fastCaltsrLog;
+        const tag = info.tag ?? 'B=8';
+        this.debugLog.info(
+          'BIOS',
+          `MEMMAN Fast-CALTSR [${tag}] 復帰 ${info.label}Seg=${info.seg} PC=${hex16(info.target)} -> DE=${hex16(cpu.de)} HL=${hex16(cpu.hl)} A=${hex8(cpu.a)}`,
+          {
+            pc: info.target,
+            step: cpu.stepCount,
+            detail: `IN(A=${hex8(info.inA)} HL=${hex16(info.inHl)}) OUT(A=${hex8(cpu.a)} BC=${hex16(cpu.bc)} DE=${hex16(cpu.de)} HL=${hex16(cpu.hl)} F=${hex8(cpu.f)})`,
+            dedupeKey: `memman-fast-caltsr-ret|${tag}|${info.seg}|${info.target}|${info.inA}|${info.inHl}|${cpu.de & 0xffff}`,
+          }
+        );
+      }
       return 'handled';
     }
     // MSX2/MSX2+ Extended BIOS hook (EXTBIO &HFFCA): intercept built-in hook (F7 01 00 40 C9)
@@ -9356,6 +10196,27 @@ export class BasicInterpreter {
       this.ram[0xffcd] === 0x40
     ) {
       return this.handleExtBioCall(cpu);
+    }
+    // MSX-DOS2 / MEMMAN Memory Mapper Jump Table (&HF2B0..&HF2DF, 16 entries x 3 bytes)
+    if (
+      a16 >= BasicInterpreter.MAPPER_JUMP_TABLE_ADDR &&
+      a16 < BasicInterpreter.MAPPER_JUMP_TABLE_ADDR + 48 &&
+      (a16 - BasicInterpreter.MAPPER_JUMP_TABLE_ADDR) % 3 === 0
+    ) {
+      return this.handleMapperJumpCall(
+        (a16 - BasicInterpreter.MAPPER_JUMP_TABLE_ADDR) / 3,
+        cpu
+      );
+    }
+    // MEMMAN 2.4 Fast-Call / Direct Entry (B=6 &HF2E0, B=8 &HF2E3, B=3 &HF2F4, B=1 &HF2F7, B=2 &HF2FA)
+    if (
+      a16 === BasicInterpreter.MEMMAN_FAST_CALL_ADDR ||
+      a16 === BasicInterpreter.MEMMAN_FAST_CALL_8_ADDR ||
+      a16 === BasicInterpreter.MEMMAN_FAST_CALL_3_ADDR ||
+      a16 === BasicInterpreter.MEMMAN_FAST_CALL_1_ADDR ||
+      a16 === BasicInterpreter.MEMMAN_FAST_CALL_2_ADDR
+    ) {
+      return this.handleMemmanFastCall(cpu, a16);
     }
     // Disk-BASIC BDOS vector (&HF37D) or MSX-DOS BDOS (&H0005 / &HF100)
     if (
@@ -9386,24 +10247,716 @@ export class BasicInterpreter {
     return 'pass';
   }
 
+  private handleMapperJumpCall(fnIdx: number, cpu: Z80Cpu): 'handled' {
+    switch (fnIdx) {
+      case 0: { // ALL_SEG: A=type (0=user, 1=sys), B=slot -> A=seg, B=slot, NC (C=error)
+        const seg = this.allocateMapperSegment((cpu.a & 0x01) !== 0);
+        if (seg !== null) {
+          cpu.a = seg;
+          cpu.b = BasicInterpreter.MAPPER_PRIMARY_SLOT;
+          cpu.f &= ~FLAG_C;
+        } else {
+          cpu.a = 0x00;
+          cpu.f |= FLAG_C;
+        }
+        return 'handled';
+      }
+      case 1: { // FRE_SEG: A=seg, B=slot -> NC (C=error)
+        if (this.freeMapperSegment(cpu.a & 0xff)) {
+          cpu.f &= ~FLAG_C;
+        } else {
+          cpu.f |= FLAG_C;
+        }
+        return 'handled';
+      }
+      case 2: // RD_SEG: A=seg, HL=addr -> A=byte
+        cpu.a = this.readMapperSegment(cpu.a & BasicInterpreter.MAPPER_SEG_MASK, cpu.hl & 0x3fff);
+        cpu.f &= ~FLAG_C;
+        return 'handled';
+      case 3: // WR_SEG: A=seg, HL=addr, E=value
+        this.writeMapperSegment(cpu.a & BasicInterpreter.MAPPER_SEG_MASK, cpu.hl & 0x3fff, cpu.e & 0xff);
+        cpu.f &= ~FLAG_C;
+        return 'handled';
+      case 4: { // CAL_SEG: IYh=slot, IYl=seg (fallback A=seg), IX=addr
+        const slot = ((cpu.iy >> 8) & 0xff) || BasicInterpreter.MAPPER_PRIMARY_SLOT;
+        const seg = (cpu.iy & 0xff) || (cpu.a & 0xff);
+        const target = cpu.ix & 0xffff;
+        return this.callMapperSegmentRoutine(cpu, seg, slot, target);
+      }
+      case 5: // CALLS
+        this.debugLog.warn('BIOS', `未実装 Mapper Jump Table 呼出: fn=${fnIdx}`, {
+          pc: cpu.pc,
+          step: cpu.stepCount,
+          detail: `A=${hex8(cpu.a)} HL=${hex16(cpu.hl)} IX=${hex16(cpu.ix)} IY=${hex16(cpu.iy)}`,
+          dedupeKey: `mapper-jump-unhandled|${fnIdx}`,
+        });
+        cpu.f &= ~FLAG_C;
+        return 'handled';
+      case 6: // PUT_PH: A=seg, H=high addr
+        this.mapperRegs[(cpu.h >> 6) & 0x03] = cpu.a & BasicInterpreter.MAPPER_SEG_MASK;
+        cpu.f &= ~FLAG_C;
+        return 'handled';
+      case 7: // GET_PH: H=high addr -> A=seg
+        cpu.a = this.mapperRegs[(cpu.h >> 6) & 0x03];
+        cpu.f &= ~FLAG_C;
+        return 'handled';
+      case 8: // PUT_P0
+        this.mapperRegs[0] = cpu.a & BasicInterpreter.MAPPER_SEG_MASK;
+        cpu.f &= ~FLAG_C;
+        return 'handled';
+      case 9: // GET_P0
+        cpu.a = this.mapperRegs[0];
+        cpu.f &= ~FLAG_C;
+        return 'handled';
+      case 10: // PUT_P1
+        this.mapperRegs[1] = cpu.a & BasicInterpreter.MAPPER_SEG_MASK;
+        cpu.f &= ~FLAG_C;
+        return 'handled';
+      case 11: // GET_P1
+        cpu.a = this.mapperRegs[1];
+        cpu.f &= ~FLAG_C;
+        return 'handled';
+      case 12: // PUT_P2
+        this.mapperRegs[2] = cpu.a & BasicInterpreter.MAPPER_SEG_MASK;
+        cpu.f &= ~FLAG_C;
+        return 'handled';
+      case 13: // GET_P2
+        cpu.a = this.mapperRegs[2];
+        cpu.f &= ~FLAG_C;
+        return 'handled';
+      case 14: // PUT_P3
+        this.mapperRegs[3] = cpu.a & BasicInterpreter.MAPPER_SEG_MASK;
+        cpu.f &= ~FLAG_C;
+        return 'handled';
+      case 15: // GET_P3
+        cpu.a = this.mapperRegs[3];
+        cpu.f &= ~FLAG_C;
+        return 'handled';
+      default:
+        return 'handled';
+    }
+  }
+
+  private handleMemmanExtBio(fnId: number, cpu: Z80Cpu): 'handled' {
+    switch (fnId) {
+      case 0x00: // Legacy presence/version check
+      case 0x1e: { // MEMMAN 2.4 GETVER / INIMEM presence check (D='M' &H4D, E=&H1E, A='e' &H65)
+        this.syncMapperVarTable();
+        const freeSegs = this.getFreeMapperSegmentCount();
+        cpu.a = 0xff; // &HFF — confirms MEMMAN 2.4+ is installed (e.g. ADD A,1 / LD A,0 / ADC A,A -> 1)
+        cpu.de = 0x0240; // MEMMAN v2.40 in DE (D=02h major, E=40h minor BCD; differs from input &H4D1E)
+        cpu.hl = BasicInterpreter.MAPPER_JUMP_TABLE_ADDR; // Page 3 MEMMAN/Mapper jump table (&HF2B0, JP entries)
+        cpu.b = BasicInterpreter.MAPPER_TOTAL_SEGMENTS;
+        cpu.c = freeSegs;
+        cpu.f &= ~(FLAG_C | FLAG_Z);
+        return 'handled';
+      }
+      case 0x01: // ALL_SEG / GETSEG
+      case 0x20: // MEMMAN 2.4 GET_P (query Page B=0..3 slot/seg -> H=slot, L=seg; fallback allocate if B>3)
+      case 0x21: { // Alias for GETSEG
+        if (fnId === 0x20 && (cpu.b & 0xff) <= 3) {
+          const page = cpu.b & 0x03;
+          const curSlot = (this.primarySlotReg >> (page * 2)) & 0x03;
+          const curSeg = this.mapperRegs[page] & BasicInterpreter.MAPPER_SEG_MASK;
+          cpu.hl = ((curSlot & 0xff) << 8) | (curSeg & 0xff);
+          cpu.a = curSeg;
+          cpu.f &= ~FLAG_C;
+          return 'handled';
+        }
+        const seg = this.allocateMapperSegment((cpu.b & 0x40) !== 0 || (cpu.a & 0x01) !== 0);
+        if (seg !== null) {
+          cpu.a = seg;
+          cpu.b = BasicInterpreter.MAPPER_PRIMARY_SLOT;
+          cpu.hl = (BasicInterpreter.MAPPER_PRIMARY_SLOT << 8) | (seg & 0xff);
+          cpu.f &= ~FLAG_C;
+        } else {
+          cpu.a = 0x00;
+          cpu.hl = 0x0000;
+          cpu.f |= FLAG_C;
+        }
+        return 'handled';
+      }
+      case 0x02: // FRE_SEG / FRESEG
+      case 0x22: { // MEMMAN 2.4 FRESEG (free 16KB segment)
+        if (this.freeMapperSegment(cpu.a & 0xff)) {
+          cpu.f &= ~FLAG_C;
+        } else {
+          cpu.f |= FLAG_C;
+        }
+        return 'handled';
+      }
+      case 0x03: // RD_SEG: A=seg, HL=addr -> A=byte
+        cpu.a = this.readMapperSegment(cpu.a & BasicInterpreter.MAPPER_SEG_MASK, cpu.hl & 0x3fff);
+        cpu.f &= ~FLAG_C;
+        return 'handled';
+      case 0x04: // WR_SEG: A=seg, HL=addr, C=value
+        this.writeMapperSegment(cpu.a & BasicInterpreter.MAPPER_SEG_MASK, cpu.hl & 0x3fff, cpu.c & 0xff);
+        cpu.f &= ~FLAG_C;
+        return 'handled';
+      case 0x06: // PUT_PH
+        this.mapperRegs[(cpu.h >> 6) & 0x03] = cpu.a & BasicInterpreter.MAPPER_SEG_MASK;
+        cpu.f &= ~FLAG_C;
+        return 'handled';
+      case 0x07: // GET_PH
+        cpu.a = this.mapperRegs[(cpu.h >> 6) & 0x03];
+        cpu.f &= ~FLAG_C;
+        return 'handled';
+      case 0x08: // PUT_P0
+        this.mapperRegs[0] = cpu.a & BasicInterpreter.MAPPER_SEG_MASK;
+        cpu.f &= ~FLAG_C;
+        return 'handled';
+      case 0x09: // GET_P0
+        cpu.a = this.mapperRegs[0];
+        cpu.f &= ~FLAG_C;
+        return 'handled';
+      case 0x0a: { // MEMMAN 2.4 GETSEG: allocate 16KB segment (B=type/flags -> H=slot, L=seg; HL=0 & C=1 on fail)
+        const isResident = (cpu.b & 0x40) !== 0 || (cpu.a & 0x01) !== 0;
+        const seg = this.allocateMapperSegment(isResident);
+        if (seg !== null) {
+          cpu.hl = (BasicInterpreter.MAPPER_PRIMARY_SLOT << 8) | (seg & 0xff);
+          cpu.a = seg & 0xff;
+          cpu.f &= ~FLAG_C;
+        } else {
+          cpu.hl = 0x0000;
+          cpu.a = 0x00;
+          cpu.f |= FLAG_C;
+        }
+        this.debugLog.info(
+          'BIOS',
+          `MEMMAN GETSEG (&H0A): ${seg !== null ? `Seg=${seg} Slot=${hex8(BasicInterpreter.MAPPER_PRIMARY_SLOT)} (HL=${hex16(cpu.hl)})` : '確保失敗 (HL=&H0000)'}`,
+          {
+            pc: 0xffca,
+            step: cpu.stepCount,
+            detail: `B=${hex8(cpu.b)} RES=${isResident ? 1 : 0} HL=${hex16(cpu.hl)}`,
+            dedupeKey: `memman-getseg-0a|${seg ?? -1}|${cpu.b & 0xff}`,
+          }
+        );
+        return 'handled';
+      }
+      case 0x0b: { // MEMMAN 2.4 RESSEG / CHGSEG: mark segment HL (H=slot, L=seg) as resident/system
+        const seg = cpu.l & BasicInterpreter.MAPPER_SEG_MASK;
+        if (seg >= 4 && seg < BasicInterpreter.MAPPER_TOTAL_SEGMENTS) {
+          this.mapperSegState[seg] = 1;
+          if (!this.mapperExtraBanks.has(seg)) {
+            this.mapperExtraBanks.set(seg, new Uint8Array(0x4000));
+          }
+          this.syncMapperVarTable();
+        }
+        cpu.f &= ~FLAG_C;
+        this.debugLog.info(
+          'BIOS',
+          `MEMMAN RESSEG (&H0B): Seg=${seg} Slot=${hex8(cpu.h)} (HL=${hex16(cpu.hl)})`,
+          {
+            pc: 0xffca,
+            step: cpu.stepCount,
+            detail: `B=${hex8(cpu.b)} HL=${hex16(cpu.hl)}`,
+            dedupeKey: `memman-resseg-0b|${cpu.hl & 0xffff}`,
+          }
+        );
+        return 'handled';
+      }
+      case 0x0c: { // MEMMAN 2.4 FRESEG: free segment HL (H=slot, L=seg)
+        if (this.freeMapperSegment(cpu.l & 0xff)) {
+          cpu.f &= ~FLAG_C;
+        } else {
+          cpu.f |= FLAG_C;
+        }
+        return 'handled';
+      }
+      case 0x0d: // GET_P2
+        cpu.a = this.mapperRegs[2];
+        cpu.f &= ~FLAG_C;
+        return 'handled';
+      case 0x0e: // PUT_P3
+        this.mapperRegs[3] = cpu.a & BasicInterpreter.MAPPER_SEG_MASK;
+        cpu.f &= ~FLAG_C;
+        return 'handled';
+      case 0x0f: // GET_P3
+        cpu.a = this.mapperRegs[3];
+        cpu.f &= ~FLAG_C;
+        return 'handled';
+      case 0x10: { // GET_INF: mapper variable table & segment counts
+        this.syncMapperVarTable();
+        cpu.a = BasicInterpreter.MAPPER_PRIMARY_SLOT;
+        cpu.b = BasicInterpreter.MAPPER_TOTAL_SEGMENTS;
+        cpu.c = this.getFreeMapperSegmentCount();
+        cpu.hl = BasicInterpreter.MAPPER_VAR_TABLE_ADDR;
+        cpu.f &= ~FLAG_C;
+        return 'handled';
+      }
+      case 0x1f: { // Get MEMMAN / Mapper jump table address
+        this.syncMapperVarTable();
+        cpu.a = BasicInterpreter.MAPPER_PRIMARY_SLOT;
+        cpu.b = BasicInterpreter.MAPPER_TOTAL_SEGMENTS;
+        cpu.c = this.getFreeMapperSegmentCount();
+        cpu.hl = BasicInterpreter.MAPPER_JUMP_TABLE_ADDR;
+        cpu.f &= ~FLAG_C;
+        return 'handled';
+      }
+      case 0x23: { // SWPSEG: map segment A into page B (default Page 1), return previous segment in A
+        const page = cpu.b <= 3 ? cpu.b & 0x03 : 1;
+        const prev = this.mapperRegs[page];
+        this.mapperRegs[page] = cpu.a & BasicInterpreter.MAPPER_SEG_MASK;
+        cpu.a = prev;
+        cpu.f &= ~FLAG_C;
+        return 'handled';
+      }
+      case 0x24: // FREALL: free all user-allocated segments
+        this.freeAllUserMapperSegments();
+        cpu.f &= ~FLAG_C;
+        return 'handled';
+      case 0x26: // MEMMAN 2.4 RDSEG: A=seg, HL=addr -> A=byte
+        cpu.a = this.readMapperSegment(cpu.a & BasicInterpreter.MAPPER_SEG_MASK, cpu.hl & 0x3fff);
+        cpu.f &= ~FLAG_C;
+        return 'handled';
+      case 0x28: // MEMMAN 2.4 WRSEG: A=seg, HL=addr, C=value
+        this.writeMapperSegment(cpu.a & BasicInterpreter.MAPPER_SEG_MASK, cpu.hl & 0x3fff, cpu.c & 0xff);
+        cpu.f &= ~FLAG_C;
+        return 'handled';
+      case 0x2a: { // MEMMAN 2.4 CALSEG: A=seg, B=slot (optional), IX/HL=target addr
+        const seg = cpu.a & BasicInterpreter.MAPPER_SEG_MASK;
+        const slot = (cpu.b & 0xff) !== 0 ? cpu.b & 0xff : BasicInterpreter.MAPPER_PRIMARY_SLOT;
+        const target =
+          cpu.ix >= 0x4000 && cpu.ix < 0xc000
+            ? cpu.ix & 0xffff
+            : cpu.hl >= 0x4000 && cpu.hl < 0xc000
+              ? cpu.hl & 0xffff
+              : 0x4000;
+        return this.callMapperSegmentRoutine(cpu, seg, slot, target);
+      }
+      case 0x2e: // MEMMAN 2.4 GETSLT: get primary mapper slot
+        cpu.a = BasicInterpreter.MAPPER_PRIMARY_SLOT;
+        cpu.f &= ~FLAG_C;
+        return 'handled';
+      case 0x30: // MEMMAN 2.4 SETSLT: no-op
+        cpu.f &= ~FLAG_C;
+        return 'handled';
+      case 0x32: { // MEMMAN 2.4 GETINF (D='M' &H4D, E=&H32, B=subfunction)
+        const sub = cpu.b & 0xff;
+        const totalSegs = BasicInterpreter.MAPPER_TOTAL_SEGMENTS;
+        const freeSegs = this.getFreeMapperSegmentCount();
+        switch (sub) {
+          case 0x00: // Total 16KB segments
+            cpu.hl = totalSegs;
+            break;
+          case 0x01: // MEMMAN 2.4 SPE_P1: fast switch Page 1 (HL: H=slot, L=seg)
+            cpu.hl = BasicInterpreter.MEMMAN_FAST_CALL_1_ADDR;
+            break;
+          case 0x02: // MEMMAN 2.4 SPE_P2: fast switch Page 2 (HL: H=slot, L=seg)
+            cpu.hl = BasicInterpreter.MEMMAN_FAST_CALL_2_ADDR;
+            break;
+          case 0x03: // MEMMAN 2.4 Fast CALTSR (BC: B=slot, C=seg)
+            cpu.hl = BasicInterpreter.MEMMAN_FAST_CALL_3_ADDR;
+            break;
+          case 0x04: // Free RAM mapper segments
+            cpu.hl = freeSegs;
+            break;
+          case 0x05: // Total MegaRAM segments
+            cpu.hl = 0x0000;
+            break;
+          case 0x06: // MEMMAN direct call entry address in Page 3 RAM (called with E=fnId)
+            cpu.hl = BasicInterpreter.MEMMAN_FAST_CALL_ADDR;
+            break;
+          case 0x07: // MEMMAN version number in HL (H=major 2, L=minor 4 -> &H0204 = v2.4)
+            cpu.hl = 0x0204;
+            break;
+          case 0x08: // MEMMAN 2.4 extended fast CALTSR (IXh=slot, IXl=seg, IY=offset/addr)
+            cpu.hl = BasicInterpreter.MEMMAN_FAST_CALL_8_ADDR;
+            break;
+          default:
+            this.debugLog.warn('BIOS', `未実装 MEMMAN GETINF (&H32) サブ機能: B=${hex8(sub)}`, {
+              pc: 0xffca,
+              step: cpu.stepCount,
+              detail: `A=${hex8(cpu.a)} BC=${hex16(cpu.bc)} HL=${hex16(cpu.hl)}`,
+              dedupeKey: `memman-getinf|${sub}`,
+            });
+            cpu.hl = 0x0000;
+            break;
+        }
+        cpu.f &= ~FLAG_C;
+        return 'handled';
+      }
+      case 0x36:
+      case 0x38: { // MEMMAN 2.4 INSTSR: register TSR name at (HL)
+        const { name, rawHex } = this.readMemmanTsrName(cpu, cpu.hl & 0xffff);
+        const key = name || `TSR_${this.memmanNextTsrId}`;
+        const rawA = cpu.a & 0xff;
+        const seg =
+          rawA >= 4 && rawA < BasicInterpreter.MAPPER_TOTAL_SEGMENTS
+            ? rawA
+            : this.pendingTsrInstall
+              ? this.pendingTsrInstall.seg
+              : this.mapperRegs[1] >= 4 && this.mapperRegs[1] < BasicInterpreter.MAPPER_TOTAL_SEGMENTS
+                ? this.mapperRegs[1]
+                : (this.allocateMapperSegment(true) ?? 4);
+        const slot = (cpu.b & 0xff) !== 0 ? cpu.b & 0xff : BasicInterpreter.MAPPER_PRIMARY_SLOT;
+        const defaultAddr =
+          this.pendingTsrInstall &&
+          this.pendingTsrInstall.entryAddr >= 0x4000 &&
+          this.pendingTsrInstall.entryAddr < 0x8000
+            ? this.pendingTsrInstall.entryAddr
+            : 0x4000;
+        const addr = cpu.ix >= 0x4000 && cpu.ix < 0x8000 ? cpu.ix & 0xffff : defaultAddr;
+        const entry = this.registerMemmanTsrEntry(key, seg, slot, addr, this.pendingTsrInstall?.filename);
+        if (this.pendingTsrInstall && !this.pendingTsrInstall.registeredNames.includes(entry.name)) {
+          this.pendingTsrInstall.registeredNames.push(entry.name);
+        }
+        this.debugLog.info(
+          'BIOS',
+          `MEMMAN INSTSR (${hex8(fnId)}): "${entry.name}" を登録 (ID=${entry.id}, Seg=${entry.seg}, Slot=${hex8(entry.slot)})`,
+          {
+            pc: 0xffca,
+            step: cpu.stepCount,
+            detail: `A=${hex8(cpu.a)} BC=${hex16(cpu.bc)} DE=${hex16(cpu.de)} HL=${hex16(cpu.hl)} IX=${hex16(cpu.ix)} IY=${hex16(cpu.iy)} RAW=[${rawHex}]`,
+          }
+        );
+        cpu.a = entry.id & 0xff;
+        cpu.b = entry.slot & 0xff;
+        cpu.f &= ~FLAG_C;
+        return 'handled';
+      }
+      case 0x3a: { // MEMMAN 2.4 REMTSR: remove TSR name at (HL)
+        const { name } = this.readMemmanTsrName(cpu, cpu.hl & 0xffff);
+        const existing = name ? this.memmanTsrs.get(name) : undefined;
+        if (existing) {
+          this.memmanTsrs.delete(name);
+          if (existing.seg >= 4 && existing.seg < BasicInterpreter.MAPPER_TOTAL_SEGMENTS) {
+            this.freeMapperSegment(existing.seg);
+          }
+          this.debugLog.info('BIOS', `MEMMAN REMTSR (&H3A): "${name}" を解除 (Seg=${existing.seg})`);
+          cpu.f &= ~FLAG_C;
+        } else {
+          cpu.f |= FLAG_C;
+        }
+        return 'handled';
+      }
+      case 0x3c: { // MEMMAN 2.4 CALTSR: call registered TSR (A=ID/Seg, IX=optional entry addr)
+        const reqId = cpu.a & 0xff;
+        let entry:
+          | { id: number; name: string; seg: number; slot: number; addr: number; sourceFile?: string }
+          | undefined;
+        for (const tsr of this.memmanTsrs.values()) {
+          if (tsr.id === reqId || tsr.seg === reqId) {
+            entry = tsr;
+            break;
+          }
+        }
+        if (!entry && reqId === 0 && this.memmanTsrs.size === 1) {
+          entry = this.memmanTsrs.values().next().value;
+        }
+        if (!entry) {
+          this.debugLog.warn('BIOS', `MEMMAN CALTSR (&H3C): 未登録 TSR (A=${hex8(reqId)})`, {
+            pc: 0xffca,
+            step: cpu.stepCount,
+            detail: `A=${hex8(cpu.a)} BC=${hex16(cpu.bc)} HL=${hex16(cpu.hl)} IX=${hex16(cpu.ix)}`,
+            dedupeKey: `memman-caltsr-miss|${reqId}`,
+          });
+          cpu.f |= FLAG_C;
+          return 'handled';
+        }
+        const target = cpu.ix >= 0x4000 && cpu.ix < 0x8000 ? cpu.ix & 0xffff : entry.addr;
+        this.debugLog.info(
+          'BIOS',
+          `MEMMAN CALTSR (&H3C): "${entry.name}" (Seg=${entry.seg}, PC=${hex16(target)}) 呼出`,
+          {
+            pc: target,
+            step: cpu.stepCount,
+            detail: `A=${hex8(cpu.a)} BC=${hex16(cpu.bc)} DE=${hex16(cpu.de)} HL=${hex16(cpu.hl)} IX=${hex16(cpu.ix)}`,
+            dedupeKey: `memman-caltsr|${entry.name}|${target}`,
+          }
+        );
+        return this.callMapperSegmentRoutine(cpu, entry.seg, entry.slot, target);
+      }
+      case 0x3e: { // MEMMAN 2.4 CHKTSR: check if TSR named at (HL) is installed (NC=installed, C=not found)
+        const { name, rawHex } = this.readMemmanTsrName(cpu, cpu.hl & 0xffff);
+        const entry = name ? this.memmanTsrs.get(name) : undefined;
+        this.debugLog.info(
+          'BIOS',
+          `MEMMAN CHKTSR (&H3E): "${name}" -> ${entry ? `登録済み (ID=${entry.id}, Seg=${entry.seg}, Slot=${hex8(entry.slot)})` : '未登録 (C=1)'}`,
+          {
+            pc: 0xffca,
+            step: cpu.stepCount,
+            detail: `HL=${hex16(cpu.hl)} RAW=[${rawHex}]`,
+            dedupeKey: `memman-chktsr|${name}|${entry ? 1 : 0}`,
+          }
+        );
+        if (entry) {
+          cpu.a = entry.seg & 0xff;
+          cpu.b = entry.slot & 0xff;
+          cpu.c = entry.seg & 0xff;
+          cpu.f &= ~FLAG_C;
+        } else {
+          cpu.a = 0x00;
+          cpu.f |= FLAG_C;
+        }
+        return 'handled';
+      }
+      case 0x46: { // MEMMAN 2.4 RESMEM / GETMEM: allocate HL bytes in resident Page 3 RAM -> HL=addr (0 if fail)
+        const reqSize = cpu.hl & 0xffff;
+        const allocAddr = this.allocateMemmanPage3Ram(reqSize);
+        if (allocAddr !== null) {
+          cpu.hl = allocAddr;
+          cpu.f &= ~FLAG_C;
+        } else {
+          cpu.hl = 0x0000;
+          cpu.f |= FLAG_C;
+        }
+        this.debugLog.info(
+          'BIOS',
+          `MEMMAN RESMEM (&H46): ${reqSize}B -> ${allocAddr !== null ? hex16(allocAddr) : '確保失敗 (HL=&H0000)'}`,
+          {
+            pc: 0xffca,
+            step: cpu.stepCount,
+            detail: `REQ=${hex16(reqSize)} ADDR=${hex16(cpu.hl)}`,
+            dedupeKey: `memman-resmem|${reqSize}|${allocAddr ?? 0}`,
+          }
+        );
+        return 'handled';
+      }
+      case 0x48: { // MEMMAN 2.4 FREMEM: release resident Page 3 RAM (no-op)
+        cpu.f &= ~FLAG_C;
+        return 'handled';
+      }
+      default:
+        this.debugLog.warn('BIOS', `未実装 MEMMAN EXTBIO 呼出: E=${hex8(fnId)}`, {
+          pc: 0xffca,
+          step: cpu.stepCount,
+          detail: `A=${hex8(cpu.a)} BC=${hex16(cpu.bc)} HL=${hex16(cpu.hl)}`,
+          dedupeKey: `memman-unhandled|${fnId}`,
+        });
+        cpu.f &= ~FLAG_C;
+        return 'handled';
+    }
+  }
+
+  private callMapperSegmentRoutine(
+    cpu: Z80Cpu,
+    seg: number,
+    slot: number,
+    targetAddr: number,
+    preserveFlags = false,
+    fastCaltsrLog?: {
+      tag?: string;
+      label: string;
+      seg: number;
+      slot: number;
+      target: number;
+      inA: number;
+      inHl: number;
+    }
+  ): 'handled' {
+    const target = targetAddr & 0xffff;
+    const page = (target >> 14) & 0x03;
+    const primary = (slot & 0x03) || BasicInterpreter.MAPPER_PRIMARY_SLOT;
+    const resolvedSeg = seg & BasicInterpreter.MAPPER_SEG_MASK;
+    if (page < 3 && this.interSlotReturnStack.length < 16) {
+      this.interSlotReturnStack.push({
+        prevPrimary: this.primarySlotReg,
+        primary,
+        prevSec: this.secondarySlotRegs[primary],
+        prevMapperPage: page,
+        prevMapperSeg: this.mapperRegs[page],
+        fastCaltsrLog,
+      });
+      const shift = page * 2;
+      this.primarySlotReg = (this.primarySlotReg & ~(0x03 << shift)) | (primary << shift);
+      if ((slot & 0x80) !== 0) {
+        const sub = (slot >> 2) & 0x03;
+        this.secondarySlotRegs[primary] =
+          (this.secondarySlotRegs[primary] & ~(0x03 << shift)) | (sub << shift);
+      }
+      this.mapperRegs[page] = resolvedSeg;
+      cpu.push16(0xfffc);
+    }
+    if (!preserveFlags) {
+      cpu.f &= ~FLAG_C;
+    }
+    cpu.push16(target);
+    return 'handled';
+  }
+
+  private readMemmanTsrName(cpu: Z80Cpu, addr: number): { name: string; rawHex: string } {
+    const raw: string[] = [];
+    let chars = '';
+    let ended = false;
+    for (let i = 0; i < 8; i++) {
+      const b = cpu.read8((addr + i) & 0xffff);
+      raw.push(b.toString(16).toUpperCase().padStart(2, '0'));
+      if (!ended) {
+        if (b === 0x00) {
+          ended = true;
+        } else if (b >= 0x20 && b <= 0x7e) {
+          chars += String.fromCharCode(b);
+        } else {
+          ended = true;
+        }
+      }
+    }
+    return { name: chars.trim().toUpperCase(), rawHex: raw.join(' ') };
+  }
+
+  private handleMemmanFastCall(cpu: Z80Cpu, entryAddr: number): 'handled' {
+    const retAddr = cpu.read16(cpu.sp);
+    const postBytes: string[] = [];
+    for (let i = 0; i < 16; i++) {
+      postBytes.push(cpu.read8((retAddr + i) & 0xffff).toString(16).toUpperCase().padStart(2, '0'));
+    }
+
+    // MEMMAN 2.4 GETINF B=1 (&HF2F7) / B=2 (&HF2FA): Fast SPE_P1 / SPE_P2 (switch Page 1 or Page 2)
+    // Input: H = Slot, L = Segment.
+    if (
+      entryAddr === BasicInterpreter.MEMMAN_FAST_CALL_1_ADDR ||
+      entryAddr === BasicInterpreter.MEMMAN_FAST_CALL_2_ADDR
+    ) {
+      const page = entryAddr === BasicInterpreter.MEMMAN_FAST_CALL_1_ADDR ? 1 : 2;
+      const slot = cpu.h & 0xff;
+      const seg = cpu.l & BasicInterpreter.MAPPER_SEG_MASK;
+      const primary = slot & 0x03;
+      const shift = page * 2;
+      this.primarySlotReg = (this.primarySlotReg & ~(0x03 << shift)) | (primary << shift);
+      if ((slot & 0x80) !== 0) {
+        const sub = (slot >> 2) & 0x03;
+        this.secondarySlotRegs[primary] =
+          (this.secondarySlotRegs[primary] & ~(0x03 << shift)) | (sub << shift);
+      }
+      if (primary === BasicInterpreter.MAPPER_PRIMARY_SLOT) {
+        this.mapperRegs[page] = seg;
+      }
+      this.debugLog.info(
+        'BIOS',
+        `MEMMAN Fast-SPE_P${page} [B=${page}] (${hex16(entryAddr)}): Slot=${hex8(slot)} Seg=${seg} (HL=${hex16(cpu.hl)})`,
+        {
+          pc: entryAddr,
+          step: cpu.stepCount,
+          detail: `RET=${hex16(retAddr)} A=${hex8(cpu.a)} BC=${hex16(cpu.bc)} DE=${hex16(cpu.de)} POST=[${postBytes.join(' ')}]`,
+          dedupeKey: `memman-fast-spe|${page}|${slot}|${seg}|${retAddr}`,
+        }
+      );
+      return 'handled';
+    }
+
+    // MEMMAN 2.4 GETINF B=3 (&HF2F4) & B=8 (&HF2E3): Fast TSR / Inter-Segment Call (CALTSR)
+    // - B=3: Input B = Slot, C = Segment (fallback IX if BC=0), calls TSR entry point in Page 1.
+    // - B=8: Input IXh = Slot, IXl = Segment (fallback BC if IX=0), IY = target addr or offset from TSR entry.
+    // All other registers (AF, BC, DE, HL) are passed through untouched to the TSR routine.
+    if (
+      entryAddr === BasicInterpreter.MEMMAN_FAST_CALL_8_ADDR ||
+      entryAddr === BasicInterpreter.MEMMAN_FAST_CALL_3_ADDR
+    ) {
+      const isB3 = entryAddr === BasicInterpreter.MEMMAN_FAST_CALL_3_ADDR;
+      const tag = isB3 ? 'B=3' : 'B=8';
+      let slot: number;
+      let seg: number;
+      if (isB3) {
+        const useIxFallback = (cpu.bc & 0xffff) === 0 && (cpu.ix & 0xffff) !== 0;
+        slot = useIxFallback ? ((cpu.ix >> 8) & 0xff) : (cpu.b & 0xff);
+        seg = useIxFallback ? (cpu.ix & 0xff) : (cpu.c & 0xff);
+      } else {
+        const useBcFallback = (cpu.ix & 0xffff) === 0 && (cpu.bc & 0xffff) !== 0;
+        slot = useBcFallback ? (cpu.b & 0xff) : ((cpu.ix >> 8) & 0xff);
+        seg = useBcFallback ? (cpu.c & 0xff) : (cpu.ix & 0xff);
+      }
+      let tsrEntry:
+        | { id: number; name: string; seg: number; slot: number; addr: number; sourceFile?: string }
+        | undefined;
+      for (const tsr of this.memmanTsrs.values()) {
+        if (tsr.seg === seg) {
+          tsrEntry = tsr;
+          if (tsr.slot === slot) break;
+        }
+      }
+      const baseAddr = tsrEntry && tsrEntry.addr >= 0x4000 && tsrEntry.addr < 0x8000 ? tsrEntry.addr : 0x4000;
+      let target = baseAddr;
+      if (!isB3) {
+        const iy = cpu.iy & 0xffff;
+        if (iy >= 0x4000 && iy < 0x8000) {
+          target = iy;
+        } else if (iy < 0x4000 && baseAddr + iy < 0x8000) {
+          target = (baseAddr + iy) & 0xffff;
+        }
+      }
+      const tsrLabel = tsrEntry ? `"${tsrEntry.name}" ` : '';
+      this.debugLog.info(
+        'BIOS',
+        `MEMMAN Fast-CALTSR [${tag}] (${hex16(entryAddr)}) -> ${tsrLabel}Seg=${seg} Slot=${hex8(slot)} PC=${hex16(target)}`,
+        {
+          pc: entryAddr,
+          step: cpu.stepCount,
+          detail: `A=${hex8(cpu.a)} BC=${hex16(cpu.bc)} DE=${hex16(cpu.de)} HL=${hex16(cpu.hl)} IX=${hex16(cpu.ix)} IY=${hex16(cpu.iy)} F=${hex8(cpu.f)} RET=${hex16(retAddr)} POST=[${postBytes.join(' ')}]`,
+          dedupeKey: `memman-fast-caltsr|${tag}|${seg}|${slot}|${target}|${cpu.a & 0xff}|${cpu.hl & 0xffff}|${retAddr}`,
+        }
+      );
+      return this.callMapperSegmentRoutine(cpu, seg, slot, target, true, {
+        tag,
+        label: tsrLabel,
+        seg,
+        slot,
+        target,
+        inA: cpu.a & 0xff,
+        inHl: cpu.hl & 0xffff,
+      });
+    }
+
+    this.debugLog.info(
+      'BIOS',
+      `MEMMAN Fast-Call [B=6] (${hex16(entryAddr)}): A=${hex8(cpu.a)} BC=${hex16(cpu.bc)} DE=${hex16(cpu.de)} HL=${hex16(cpu.hl)}`,
+      {
+        pc: entryAddr,
+        step: cpu.stepCount,
+        detail: `RET=${hex16(retAddr)} IX=${hex16(cpu.ix)} IY=${hex16(cpu.iy)} F=${hex8(cpu.f)} POST=[${postBytes.join(' ')}]`,
+        dedupeKey: `memman-fastcall|${entryAddr}|${cpu.e & 0xff}|${cpu.b & 0xff}|${retAddr}`,
+      }
+    );
+    return this.handleMemmanExtBio(cpu.e & 0xff, cpu);
+  }
+
   private handleExtBioCall(cpu: Z80Cpu): 'handled' {
     const devId = cpu.d & 0xff;
     const fnId = cpu.e & 0xff;
+    const retAddr = cpu.read16(cpu.sp);
+    const postBytes: string[] = [];
+    for (let i = 0; i < 16; i++) {
+      postBytes.push(cpu.read8((retAddr + i) & 0xffff).toString(16).toUpperCase().padStart(2, '0'));
+    }
     this.debugLog.info(
       'BIOS',
       `EXTBIO (&HFFCA): D=${hex8(devId)} E=${hex8(fnId)} A=${hex8(cpu.a)} HL=${hex16(cpu.hl)}`,
       {
         pc: 0xffca,
         step: cpu.stepCount,
-        dedupeKey: `extbio|${devId}|${fnId}`,
+        detail: `RET=${hex16(retAddr)} BC=${hex16(cpu.bc)} F=${hex8(cpu.f)} POST=[${postBytes.join(' ')}]`,
+        dedupeKey: `extbio|${devId}|${fnId}|${cpu.a & 0xff}|${retAddr}`,
       }
     );
     if (devId === 0x00 && fnId === 0x00) {
       // Broadcast: append installed Extended BIOS device IDs at (HL) and advance HL
       const hl = cpu.hl & 0xffff;
-      cpu.write8(hl, 0x11); // 0x11 = MSX2/MSX2+ Kanji Driver (KNJDRV)
-      cpu.hl = (hl + 1) & 0xffff;
+      cpu.write8(hl, 0x04); // 0x04 = MSX-DOS2 Memory Mapper
+      cpu.write8((hl + 1) & 0xffff, 0x11); // 0x11 = MSX2/MSX2+ Kanji Driver (KNJDRV)
+      cpu.write8((hl + 2) & 0xffff, 0x4d); // 0x4D = MEMMAN ('M')
+      cpu.hl = (hl + 3) & 0xffff;
       return 'handled';
+    }
+    if (devId === 0x04) {
+      // MSX-DOS2 Memory Mapper Support Routines
+      if (fnId === 0x01) {
+        // Get mapper variable table -> A = primary slot, HL = table addr
+        this.syncMapperVarTable();
+        cpu.a = BasicInterpreter.MAPPER_PRIMARY_SLOT;
+        cpu.hl = BasicInterpreter.MAPPER_VAR_TABLE_ADDR;
+      } else if (fnId === 0x02) {
+        // Get mapper jump table -> A = total segments, B = primary slot, C = free segments, HL = jump table addr
+        this.syncMapperVarTable();
+        cpu.a = BasicInterpreter.MAPPER_TOTAL_SEGMENTS;
+        cpu.b = BasicInterpreter.MAPPER_PRIMARY_SLOT;
+        cpu.c = this.getFreeMapperSegmentCount();
+        cpu.hl = BasicInterpreter.MAPPER_JUMP_TABLE_ADDR;
+      }
+      return 'handled';
+    }
+    if (devId === 0x4d) {
+      // MEMMAN (MSX-Club Gouda Extended Memory Manager, Device ID 'M' = &H4D)
+      return this.handleMemmanExtBio(fnId, cpu);
     }
     if (devId === 0x11) {
       // MSX2/MSX2+ Kanji Driver (KNJDRV)

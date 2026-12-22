@@ -87,9 +87,14 @@ export function isLzhBuffer(bytes: Uint8Array): boolean {
 }
 
 function decodeLzhBytes(rawBytes: Uint8Array): string {
+  // Trim trailing NUL padding produced by some legacy MSX/DOS LHA encoders
+  let len = rawBytes.length;
+  while (len > 0 && rawBytes[len - 1] === 0) {
+    len--;
+  }
   // Replace LHA directory separator (0xFF) with '/' (safe for Shift-JIS since 0xFF is never a valid SJIS byte)
-  const sanitized = new Uint8Array(rawBytes.length);
-  for (let i = 0; i < rawBytes.length; i++) {
+  const sanitized = new Uint8Array(len);
+  for (let i = 0; i < len; i++) {
     sanitized[i] = rawBytes[i] === 0xff ? 0x2f : rawBytes[i];
   }
 
@@ -205,10 +210,7 @@ function makeHuffmanTable(
   }
 
   const tableSize = 1 << tableBits;
-  const clearStart = start[tableBits + 1] >>> jutbits;
-  if (clearStart !== 0 && clearStart < tableSize) {
-    table.fill(0, clearStart, tableSize);
-  }
+  table.fill(0, 0, tableSize);
 
   let avail = nchar;
   const mask = 1 << (15 - tableBits);
@@ -431,6 +433,261 @@ function decompressLhStatic(
   return out;
 }
 
+/**
+ * Precomputed static Huffman tables for -lh1- upper 6-bit position decoding
+ * (standard Yoshizaki / Okumura LHarc 1.13 d_code and d_len tables).
+ */
+const { LH1_D_CODE, LH1_D_LEN } = (() => {
+  const dCode = new Uint8Array(256);
+  const dLen = new Uint8Array(256);
+  const groups: Array<[number, number, number, number]> = [
+    [0x00, 1, 3, 32],
+    [0x01, 3, 4, 16],
+    [0x04, 8, 5, 8],
+    [0x0c, 12, 6, 4],
+    [0x18, 24, 7, 2],
+    [0x30, 16, 8, 1],
+  ];
+  let idx = 0;
+  for (const [startSym, count, len, repeat] of groups) {
+    for (let s = 0; s < count; s++) {
+      for (let r = 0; r < repeat; r++) {
+        dCode[idx] = startSym + s;
+        dLen[idx] = len;
+        idx++;
+      }
+    }
+  }
+  return { LH1_D_CODE: dCode, LH1_D_LEN: dLen };
+})();
+
+/**
+ * Decompresses LHA -lh1- streams (LHarc 1.13 dynamic Huffman + 4KB LZSS).
+ */
+function decompressLh1(compressed: Uint8Array, originalSize: number): Uint8Array {
+  const out = new Uint8Array(originalSize);
+  if (originalSize === 0) return out;
+
+  const reader = new MsbBitReader(compressed);
+  const MAXMATCH_LH1 = 60;
+  const N_CHAR = 256 - THRESHOLD + MAXMATCH_LH1 + 1; // 314
+  const T = N_CHAR * 2 - 1; // 627
+  const R = T - 1; // 626
+  const MAX_FREQ = 0x8000;
+
+  const freq = new Uint16Array(T + 1);
+  const prnt = new Uint16Array(T + N_CHAR);
+  const son = new Uint16Array(T);
+
+  // Initialize adaptive Huffman tree
+  for (let i = 0; i < N_CHAR; i++) {
+    freq[i] = 1;
+    son[i] = i + T;
+    prnt[i + T] = i;
+  }
+  for (let i = 0, j = N_CHAR; j <= R; i += 2, j++) {
+    freq[j] = freq[i] + freq[i + 1];
+    son[j] = i;
+    prnt[i] = j;
+    prnt[i + 1] = j;
+  }
+  freq[T] = 0xffff;
+  prnt[R] = 0;
+
+  const reconst = (): void => {
+    let j = 0;
+    for (let i = 0; i < T; i++) {
+      if (son[i] >= T) {
+        freq[j] = (freq[i] + 1) >>> 1;
+        son[j] = son[i];
+        j++;
+      }
+    }
+    for (let i = 0, jj = N_CHAR; jj < T; i += 2, jj++) {
+      const f = freq[i] + freq[i + 1];
+      freq[jj] = f;
+      let k = jj - 1;
+      while (k >= 0 && f < freq[k]) {
+        k--;
+      }
+      k++;
+      for (let m = jj; m > k; m--) {
+        freq[m] = freq[m - 1];
+        son[m] = son[m - 1];
+      }
+      freq[k] = f;
+      son[k] = i;
+    }
+    for (let i = 0; i < T; i++) {
+      const k = son[i];
+      if (k >= T) {
+        prnt[k] = i;
+      } else {
+        prnt[k] = i;
+        prnt[k + 1] = i;
+      }
+    }
+  };
+
+  const update = (sym: number): void => {
+    if (freq[R] === MAX_FREQ) {
+      reconst();
+    }
+    let node = prnt[sym + T];
+    do {
+      const k = ++freq[node];
+      let l = node + 1;
+      if (k > freq[l]) {
+        while (k > freq[++l]) {
+          // Sentinel freq[T] = 0xffff terminates loop
+        }
+        l--;
+        freq[node] = freq[l];
+        freq[l] = k;
+
+        const i = son[node];
+        prnt[i] = l;
+        if (i < T) prnt[i + 1] = l;
+
+        const j = son[l];
+        son[l] = i;
+        prnt[j] = node;
+        if (j < T) prnt[j + 1] = node;
+
+        son[node] = j;
+        node = l;
+      }
+      node = prnt[node];
+    } while (node !== 0);
+  };
+
+  const decodeChar = (): number => {
+    let c = son[R];
+    while (c < T) {
+      c += reader.getBits(1);
+      c = son[c];
+    }
+    c -= T;
+    update(c);
+    return c;
+  };
+
+  const decodePosition = (): number => {
+    let i = reader.getBits(8);
+    const upper = LH1_D_CODE[i] << 6;
+    let extraBits = LH1_D_LEN[i] - 2;
+    while (extraBits-- > 0) {
+      i = (i << 1) | reader.getBits(1);
+    }
+    return upper | (i & 0x3f);
+  };
+
+  let outPos = 0;
+  while (outPos < originalSize) {
+    const c = decodeChar();
+    if (c < 256) {
+      out[outPos++] = c;
+    } else {
+      const matchLen = c - 256 + THRESHOLD;
+      const offset = decodePosition();
+      let srcIdx = outPos - offset - 1;
+      for (let k = 0; k < matchLen && outPos < originalSize; k++) {
+        out[outPos++] = srcIdx >= 0 ? out[srcIdx] : 0x20;
+        srcIdx++;
+      }
+    }
+  }
+
+  return out;
+}
+
+/**
+ * Decompresses LArc -lz5- streams (4KB LZSS with LSB-first flag bytes).
+ */
+function decompressLz5(compressed: Uint8Array, originalSize: number): Uint8Array {
+  const out = new Uint8Array(originalSize);
+  if (originalSize === 0) return out;
+
+  const ring = new Uint8Array(4096);
+  let idx = 0;
+  for (let i = 0; i < 256; i++) {
+    for (let j = 0; j < 13; j++) ring[idx++] = i;
+  }
+  for (let i = 0; i < 256; i++) ring[idx++] = i;
+  for (let i = 255; i >= 0; i--) ring[idx++] = i;
+  for (let i = 0; i < 128; i++) ring[idx++] = 0;
+  for (let i = 0; i < 110; i++) ring[idx++] = 0x20;
+  for (let i = 0; i < 18; i++) ring[idx++] = 0;
+
+  let r = 4078;
+  let flags = 0;
+  let srcPos = 0;
+  let outPos = 0;
+
+  while (outPos < originalSize && srcPos < compressed.length) {
+    flags >>>= 1;
+    if ((flags & 0x100) === 0) {
+      flags = compressed[srcPos++] | 0xff00;
+      if (srcPos > compressed.length) break;
+    }
+    if ((flags & 1) !== 0) {
+      if (srcPos >= compressed.length) break;
+      const b = compressed[srcPos++];
+      out[outPos++] = b;
+      ring[r] = b;
+      r = (r + 1) & 4095;
+    } else {
+      if (srcPos + 1 >= compressed.length) break;
+      const b1 = compressed[srcPos++];
+      const b2 = compressed[srcPos++];
+      const matchPos = b1 | ((b2 & 0xf0) << 4);
+      const matchLen = (b2 & 0x0f) + 3;
+      for (let k = 0; k < matchLen && outPos < originalSize; k++) {
+        const b = ring[(matchPos + k) & 4095];
+        out[outPos++] = b;
+        ring[r] = b;
+        r = (r + 1) & 4095;
+      }
+    }
+  }
+
+  return out;
+}
+
+/**
+ * Decompresses LArc -lzs- streams (2KB LZSS with MSB-first bit stream).
+ */
+function decompressLzs(compressed: Uint8Array, originalSize: number): Uint8Array {
+  const out = new Uint8Array(originalSize);
+  if (originalSize === 0) return out;
+
+  const reader = new MsbBitReader(compressed);
+  const ring = new Uint8Array(2048);
+  ring.fill(0x20);
+  let r = 2048 - 17;
+  let outPos = 0;
+
+  while (outPos < originalSize) {
+    if (reader.getBits(1) === 1) {
+      const b = reader.getBits(8);
+      out[outPos++] = b;
+      ring[r] = b;
+      r = (r + 1) & 2047;
+    } else {
+      const matchPos = reader.getBits(11);
+      const matchLen = reader.getBits(4) + 2;
+      for (let k = 0; k < matchLen && outPos < originalSize; k++) {
+        const b = ring[(matchPos + k) & 2047];
+        out[outPos++] = b;
+        ring[r] = b;
+        r = (r + 1) & 2047;
+      }
+    }
+  }
+
+  return out;
+}
+
 interface ParsedExtendedHeaders {
   fileName?: string;
   dirName?: string;
@@ -473,7 +730,8 @@ function parseExtendedHeaders(
 /**
  * Extracts all non-directory files from a standard LZH (LHA) archive.
  * Supports Level 0, Level 1, and Level 2 headers, Shift-JIS / UTF-8 filenames,
- * and -lh0- / -lz4- / -pm0- (stored) as well as -lh4- / -lh5- / -lh6- / -lh7- compression.
+ * and -lh0- / -lz4- / -pm0- (stored), -lh1- (LHarc dynamic Huffman),
+ * -lz5- / -lzs- (LArc LZSS), and -lh4- / -lh5- / -lh6- / -lh7- compression.
  */
 export function extractLzhArchive(buffer: ArrayBuffer | Uint8Array): ExtractedLzhEntry[] {
   const bytes = buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer);
@@ -581,6 +839,12 @@ export function extractLzhArchive(buffer: ArrayBuffer | Uint8Array): ExtractedLz
     if (STORED_METHODS.has(method)) {
       const len = Math.min(compressedSlice.byteLength, originalSize);
       fileBytes = new Uint8Array(compressedSlice.subarray(0, len));
+    } else if (method === '-lh1-') {
+      fileBytes = decompressLh1(compressedSlice, originalSize);
+    } else if (method === '-lz5-') {
+      fileBytes = decompressLz5(compressedSlice, originalSize);
+    } else if (method === '-lzs-') {
+      fileBytes = decompressLzs(compressedSlice, originalSize);
     } else if (method in LH_METHODS) {
       fileBytes = decompressLhStatic(compressedSlice, originalSize, LH_METHODS[method]);
     } else {

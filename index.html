@@ -123,8 +123,8 @@
           <button id="btn-copy" class="action-btn btn-util code-only-ctrl" type="button">コピー</button>
           <button id="btn-paste" class="action-btn btn-util code-only-ctrl" type="button">貼り付け</button>
           <button id="btn-clear" class="action-btn btn-danger code-only-ctrl" type="button">クリア</button>
-          <input id="file-load-input" type="file" accept=".zip,.lzh,.dsk,.cas,.wav,.bas,.bin,.com,.dat,.asm,.z80,.s,.txt,.rom,.mx1,.mx2,.sc2,.sc5,.sc7,.sc8,.sca,.scb,.scc,.sta,application/zip,application/x-lzh-compressed,audio/wav,text/plain,application/octet-stream" multiple hidden>
-          <input id="bindisk-file-input" type="file" accept=".zip,.lzh,.dsk,.cas,.wav,.bin,.com,.rom,.mx1,.mx2,.dat,.bas,.asm,.z80,.s,.txt,.sc2,.sc5,.sc7,.sc8,.sca,.scb,.scc,.sta,application/zip,application/x-lzh-compressed,audio/wav,application/octet-stream,text/plain" multiple hidden>
+          <input id="file-load-input" type="file" accept=".zip,.lzh,.lha,.dsk,.cas,.wav,.bas,.bin,.com,.dat,.asm,.z80,.s,.txt,.rom,.mx1,.mx2,.sc2,.sc5,.sc7,.sc8,.sca,.scb,.scc,.sta,application/zip,application/x-lzh-compressed,application/x-lha,audio/wav,text/plain,application/octet-stream" multiple hidden>
+          <input id="bindisk-file-input" type="file" accept=".zip,.lzh,.lha,.dsk,.cas,.wav,.bin,.com,.rom,.mx1,.mx2,.dat,.bas,.asm,.z80,.s,.txt,.sc2,.sc5,.sc7,.sc8,.sca,.scb,.scc,.sta,application/zip,application/x-lzh-compressed,application/x-lha,audio/wav,application/octet-stream,text/plain" multiple hidden>
         </div>
 
         <!-- Command Selector Palette (BASIC tab only) -->
@@ -311,7 +311,7 @@ MSG:    DB &quot;HELLO Z80!&quot;, 13, 10, 0" aria-label="Z80 アセンブリコ
     <div id="bindisk-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="bindisk-modal-title">
       <div class="modal-card bindisk-modal-card">
         <div class="modal-head">
-          <h3 id="bindisk-modal-title">💾 仮想ディスク (.DSK / .CAS / .WAV / .ROM / .MX1 / .MX2 / .COM / .STA)</h3>
+          <h3 id="bindisk-modal-title">💾 仮想ディスク (.ZIP / .LZH / .DSK / .CAS / .WAV / .ROM / .COM / .STA)</h3>
           <button id="bindisk-modal-close" class="modal-close" type="button" aria-label="閉じる">✕</button>
         </div>
         <p class="modal-desc">
@@ -321,7 +321,7 @@ MSG:    DB &quot;HELLO Z80!&quot;, 13, 10, 0" aria-label="Z80 アセンブリコ
         <div id="bindisk-dropzone" class="bindisk-dropzone" tabindex="0" role="button" aria-label=".zip / .lzh / .dsk / .cas / .wav / .rom / .mx1 / .mx2 / .com / .sta や .bas / .bin / .dat ファイルをドラッグ＆ドロップまたはクリックして選択">
           <div class="bindisk-drop-icon">📦</div>
           <div class="bindisk-drop-text">ここに <strong>.dsk / .cas / .wav / .rom / .mx1 / .mx2 / .com / .sta</strong> や <strong>.zip / .lzh / .bas / .bin / .dat</strong> をドラッグ＆ドロップ</div>
-          <button id="btn-bindisk-upload" class="action-btn btn-run" type="button">ファイルを選択 (.DSK / .CAS / .WAV / .ROM / .COM / .STA 等)</button>
+          <button id="btn-bindisk-upload" class="action-btn btn-run" type="button">ファイルを選択 (.ZIP / .LZH / .DSK / .CAS / .ROM / .COM 等)</button>
         </div>
 
         <div class="bindisk-list-head">

@@ -20,6 +20,8 @@ export interface VirtualBinFile {
   isRom?: boolean;
   /** True when recognized as an MSX-DOS .COM executable loaded at &H0100 */
   isCom?: boolean;
+  /** True when recognized as a MEMMAN 2.4 .TSR resident driver loaded into a Page 1 (&H4000) mapper segment */
+  isTsr?: boolean;
   /** Detected ROM layout category when isRom is true */
   romKind?: VirtualRomKind;
   /** True when the ROM requires a MegaROM bank mapper (>64KB or 64KB mapper ROM) */
@@ -144,7 +146,7 @@ export function classifyVirtualFileKind(
   if (/\.(TXT|DOC|MD|NFO|ME)$/i.test(normalizedName)) return 'text';
   if (
     hasMsxHeader ||
-    /\.(BIN|ROM|MX1|MX2|SC[0-8A-C]|SR[5-8A-C]|GE[5-8A-C]|GRP|PIC|SPR|CHR|MUS|BGM|MGS|OVL|COM|OBJ|ML)$/i.test(
+    /\.(BIN|ROM|MX1|MX2|SC[0-8A-C]|SR[5-8A-C]|GE[5-8A-C]|GRP|PIC|SPR|CHR|MUS|BGM|MGS|OVL|COM|TSR|OBJ|ML)$/i.test(
       normalizedName
     )
   ) {
@@ -420,6 +422,24 @@ export function parseBinFile(
     };
   }
 
+  if (!isTextExt && /\.TSR$/i.test(name)) {
+    const startAddr = 0x4000;
+    const endAddr = Math.min(0x7fff, startAddr + Math.max(0, bytes.length - 1));
+    return {
+      name,
+      relativePath,
+      fileKind: 'bin',
+      bytes,
+      hasMsxHeader: false,
+      isTsr: true,
+      startAddr,
+      endAddr,
+      execAddr: startAddr,
+      payloadOffset: 0,
+      payloadLength: bytes.length,
+    };
+  }
+
   const startAddr = DEFAULT_RAW_LOAD_ADDR;
   const endAddr = (startAddr + Math.max(0, bytes.length - 1)) & 0xffff;
   return {
@@ -521,7 +541,7 @@ export function selectMainBasicFile(
     }
 
     if (archiveBaseName) {
-      const targetStem = normalizeBinFilename(archiveBaseName).replace(/\.(ZIP|LZH|DSK|CAS|WAV)$/i, '');
+      const targetStem = normalizeBinFilename(archiveBaseName).replace(/\.(ZIP|LZH|LHA|DSK|CAS|WAV)$/i, '');
       const stemMatch = basFiles.find(
         (f) => f.name.replace(/\.(BAS|LDR)$/i, '') === targetStem
       );
@@ -659,7 +679,7 @@ export function selectMainBinFile(
   }
 
   if (archiveBaseName) {
-    const targetStem = normalizeBinFilename(archiveBaseName).replace(/\.(ZIP|LZH|DSK|CAS|WAV)$/i, '');
+    const targetStem = normalizeBinFilename(archiveBaseName).replace(/\.(ZIP|LZH|LHA|DSK|CAS|WAV)$/i, '');
     const stemMatch = bins.find((f) => f.name.replace(/\.[^.]+$/, '') === targetStem);
     if (stemMatch) return stemMatch;
   }

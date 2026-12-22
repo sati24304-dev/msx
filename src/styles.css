@@ -2080,6 +2080,12 @@ body.is-resizing-row * {
   border: 1px solid rgba(255, 196, 98, 0.6);
 }
 
+.bindisk-kind-tsr {
+  background: rgba(255, 118, 178, 0.22);
+  color: #ffb3d6;
+  border: 1px solid rgba(255, 134, 190, 0.55);
+}
+
 .bindisk-kind-text,
 .bindisk-kind-data {
   background: rgba(62, 228, 255, 0.18);

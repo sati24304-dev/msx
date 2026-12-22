@@ -5123,7 +5123,7 @@ class RetroBasicDojoApp {
 
     for (const item of inputs) {
       const looksZip = /\.zip$/i.test(item.name) || isZipBuffer(item.bytes);
-      const looksLzh = !looksZip && (/\.lzh$/i.test(item.name) || isLzhBuffer(item.bytes));
+      const looksLzh = !looksZip && (/\.(lzh|lha)$/i.test(item.name) || isLzhBuffer(item.bytes));
       const looksDsk =
         !looksZip && !looksLzh && (/\.dsk$/i.test(item.name) || isDskBuffer(item.bytes));
       const looksCas =
@@ -5360,7 +5360,12 @@ class RetroBasicDojoApp {
         );
       } else {
         const gfxMode = detectMsxScreenModeFromFilename(mainBin.name);
-        const stub = this.buildBinLaunchStub(mainBin.name, Boolean(mainBin.isRom), Boolean(mainBin.isCom));
+        const stub = this.buildBinLaunchStub(
+          mainBin.name,
+          Boolean(mainBin.isRom),
+          Boolean(mainBin.isCom),
+          Boolean(mainBin.isTsr)
+        );
         const launchDesc =
           gfxMode !== null
             ? `SCREEN ${gfxMode}`
@@ -5370,7 +5375,9 @@ class RetroBasicDojoApp {
                 ? `ROM Slot 2 ${formatHex16(mainBin.startAddr)}〜${formatHex16(mainBin.endAddr)} / INIT ${formatHex16(mainBin.execAddr)}`
                 : mainBin.isCom
                   ? `MSX-DOS .COM TPA &H0100 (${mainBin.payloadLength}B)`
-                  : `BLOAD ${formatHex16(mainBin.startAddr)} / EXEC ${formatHex16(mainBin.execAddr)}`;
+                  : mainBin.isTsr
+                    ? `MEMMAN .TSR Page 1 &H4000 (${mainBin.payloadLength}B)`
+                    : `BLOAD ${formatHex16(mainBin.startAddr)} / EXEC ${formatHex16(mainBin.execAddr)}`;
         const headerLabel =
           mainBin.isRom && mainBin.isMegaRom
             ? `MegaROM (${mainBin.megaRomMapperLabel ?? 'ASCII8'})`
@@ -5378,16 +5385,18 @@ class RetroBasicDojoApp {
               ? `MSX ROM (${(mainBin.romKind ?? 'rom').toUpperCase()})`
               : mainBin.isCom
                 ? 'MSX-DOS COM'
-                : mainBin.hasMsxHeader
-                  ? 'MSX BIN'
-                  : 'RAW';
+                : mainBin.isTsr
+                  ? 'MEMMAN TSR'
+                  : mainBin.hasMsxHeader
+                    ? 'MSX BIN'
+                    : 'RAW';
         const mapperReason =
           mainBin.isRom && mainBin.isMegaRom && mainBin.megaRomDetectionReason
             ? ` / ${mainBin.megaRomDetectionReason}`
             : '';
         this.debugLogger.info(
           'DISK',
-          `${mainBin.isRom && mainBin.isMegaRom ? 'MegaROM自動起動' : mainBin.isRom ? 'ROM自動起動' : mainBin.isCom ? 'MSX-DOS .COM自動起動' : 'バイナリ自動起動'}: "${mainBin.name}" (${launchDesc})`,
+          `${mainBin.isRom && mainBin.isMegaRom ? 'MegaROM自動起動' : mainBin.isRom ? 'ROM自動起動' : mainBin.isCom ? 'MSX-DOS .COM自動起動' : mainBin.isTsr ? 'MEMMAN .TSR常駐読込' : 'バイナリ自動起動'}: "${mainBin.name}" (${launchDesc})`,
           { detail: `${mainBin.bytes.length}B / ヘッダ=${headerLabel}${mapperReason}` }
         );
         this.loadBasicCodeIntoEditor(mainBin.name, stub, true);
@@ -5411,9 +5420,13 @@ class RetroBasicDojoApp {
                 ? sourceLabel
                   ? `${sourceLabel}の ${addedEntries.length}件を仮想ディスクに登録し、「${mainBin.name}」を MSX-DOS 起動しました！`
                   : `「${mainBin.name}」を仮想ディスクに登録し、MSX-DOS (.COM) 起動しました！`
-                : sourceLabel
-                  ? `${sourceLabel}の ${addedEntries.length}件を仮想ディスクに登録し、「${mainBin.name}」を BLOAD 起動しました！`
-                  : `「${mainBin.name}」を仮想ディスクに登録し、BLOAD 自動起動しました！`,
+                : mainBin.isTsr
+                  ? sourceLabel
+                    ? `${sourceLabel}の ${addedEntries.length}件を仮想ディスクに登録し、「${mainBin.name}」を MEMMAN TSR 常駐登録しました！`
+                    : `「${mainBin.name}」を仮想ディスクに登録し、MEMMAN TSR 常駐登録しました！`
+                  : sourceLabel
+                    ? `${sourceLabel}の ${addedEntries.length}件を仮想ディスクに登録し、「${mainBin.name}」を BLOAD 起動しました！`
+                    : `「${mainBin.name}」を仮想ディスクに登録し、BLOAD 自動起動しました！`,
           'success'
         );
       }
@@ -5437,9 +5450,11 @@ class RetroBasicDojoApp {
           ? `${entry.name} (${formatHex16(entry.startAddr)}〜${formatHex16(entry.endAddr)} / INIT:${formatHex16(entry.execAddr)})`
           : entry.isCom
             ? `${entry.name} (MSX-DOS &H0100 / ${entry.bytes.length}B)`
-            : entry.hasMsxHeader
-              ? `${entry.name} (${formatHex16(entry.startAddr)}〜${formatHex16(entry.endAddr)})`
-              : `${entry.name} (${entry.bytes.length}B)`;
+            : entry.isTsr
+              ? `${entry.name} (MEMMAN TSR &H4000 / ${entry.bytes.length}B)`
+              : entry.hasMsxHeader
+                ? `${entry.name} (${formatHex16(entry.startAddr)}〜${formatHex16(entry.endAddr)})`
+                : `${entry.name} (${entry.bytes.length}B)`;
       this.showToast(`仮想ディスクに「${detail}」を登録しました`, 'success');
     } else {
       const sourceLabel =
@@ -5457,7 +5472,7 @@ class RetroBasicDojoApp {
     }
   }
 
-  private buildBinLaunchStub(filename: string, isRom = false, isCom = false): string {
+  private buildBinLaunchStub(filename: string, isRom = false, isCom = false, isTsr = false): string {
     const gfxMode = detectMsxScreenModeFromFilename(filename);
     if (gfxMode !== null) {
       const needsPalette =
@@ -5475,16 +5490,42 @@ class RetroBasicDojoApp {
     if (isRom) {
       return `10 REM === MSX カートリッジROM 自動起動 ===\n20 BLOAD "${filename}", R`;
     }
+    if (isTsr) {
+      return `10 REM === MEMMAN 2.4 .TSR 常駐ドライバ読込 ===\n20 BLOAD "${filename}", R`;
+    }
     if (isCom) {
       const diskFiles = this.interpreter.listBinFiles();
+      const upperTarget = filename.toUpperCase();
+      const tsrFiles = diskFiles.filter((f) => f.isTsr && f.name.toUpperCase() !== upperTarget);
+      const preloadLines: string[] = [];
+      for (const tsr of tsrFiles) {
+        preloadLines.push(`BLOAD "${tsr.name}", R`);
+        const tsrStem = tsr.name.replace(/\.[^.]+$/, '').toUpperCase();
+        const companionCom = diskFiles.find(
+          (f) =>
+            f.isCom &&
+            f.name.toUpperCase() === `${tsrStem}.COM` &&
+            f.name.toUpperCase() !== upperTarget
+        );
+        if (companionCom) {
+          preloadLines.push(`BLOAD "${companionCom.name}", R`);
+        }
+      }
       const sampleArg = diskFiles.find(
         (f) =>
-          f.name.toUpperCase() !== filename.toUpperCase() &&
-          /\.(SCE|DAT|TXT|BGM|MML|BIN)$/i.test(f.name) &&
+          f.name.toUpperCase() !== upperTarget &&
+          /\.(SCE|DAT|TXT|BGM|MML|BIN|GIO)$/i.test(f.name) &&
           !/^README\./i.test(f.name)
       );
       const hint = sampleArg ? ` (引数例: BLOAD "${filename} ${sampleArg.name}", R)` : '';
-      return `10 REM === MSX-DOS .COM 自動起動${hint} ===\n20 BLOAD "${filename}", R`;
+      const lines = [`10 REM === MSX-DOS .COM 自動起動${hint} ===`];
+      let lineNo = 20;
+      for (const stmt of preloadLines) {
+        lines.push(`${lineNo} ${stmt}`);
+        lineNo += 10;
+      }
+      lines.push(`${lineNo} BLOAD "${filename}", R`);
+      return lines.join('\n');
     }
     return `10 REM === 仮想ディスク バイナリ自動起動 ===\n20 BLOAD "${filename}", R`;
   }
@@ -5533,16 +5574,20 @@ class RetroBasicDojoApp {
       nameRow.className = 'bindisk-item-name-row';
 
       const badge = document.createElement('span');
-      badge.className = `bindisk-kind-badge bindisk-kind-${f.isRom ? 'rom' : f.fileKind}`;
+      badge.className = `bindisk-kind-badge bindisk-kind-${f.isRom ? 'rom' : f.isTsr ? 'tsr' : f.fileKind}`;
       badge.textContent = f.isRom
         ? 'ROM'
-        : f.fileKind === 'bas'
-          ? 'BAS'
-          : f.fileKind === 'bin'
-            ? 'BIN'
-            : f.fileKind === 'text'
-              ? 'TXT'
-              : 'DAT';
+        : f.isTsr
+          ? 'TSR'
+          : f.isCom
+            ? 'COM'
+            : f.fileKind === 'bas'
+              ? 'BAS'
+              : f.fileKind === 'bin'
+                ? 'BIN'
+                : f.fileKind === 'text'
+                  ? 'TXT'
+                  : 'DAT';
 
       const nameEl = document.createElement('span');
       nameEl.className = 'bindisk-item-name';
@@ -5557,6 +5602,10 @@ class RetroBasicDojoApp {
         metaEl.textContent = `MegaROM (${Math.round(f.bytes.length / 1024)}KB · ${f.megaRomMapperLabel ?? 'ASCII8'}) · INIT:${formatHex16(f.execAddr)}`;
       } else if (f.isRom) {
         metaEl.textContent = `MSX ROM (${Math.round(f.bytes.length / 1024)}KB) · ${formatHex16(f.startAddr)}〜${formatHex16(f.endAddr)} / INIT:${formatHex16(f.execAddr)}`;
+      } else if (f.isTsr) {
+        metaEl.textContent = `MEMMAN TSR (${f.bytes.length}B) · Page 1 ${formatHex16(f.startAddr)}〜${formatHex16(f.endAddr)} 常駐ドライバ`;
+      } else if (f.isCom) {
+        metaEl.textContent = `MSX-DOS .COM (${f.bytes.length}B) · ${formatHex16(f.startAddr)}〜${formatHex16(f.endAddr)}`;
       } else if (f.hasMsxHeader) {
         metaEl.textContent = `MSX BIN (${f.bytes.length}B) · ${formatHex16(f.startAddr)}〜${formatHex16(f.endAddr)} / 実行:${formatHex16(f.execAddr)}`;
       } else if (f.fileKind === 'bin') {
@@ -5589,17 +5638,27 @@ class RetroBasicDojoApp {
         runBinBtn.type = 'button';
         runBinBtn.className = 'action-btn btn-run bindisk-mini-btn';
         runBinBtn.textContent =
-          gfxMode !== null ? `▶ SCREEN ${gfxMode}表示` : f.isRom ? '▶ ROM起動' : '▶ BLOAD起動';
+          gfxMode !== null
+            ? `▶ SCREEN ${gfxMode}表示`
+            : f.isRom
+              ? '▶ ROM起動'
+              : f.isTsr
+                ? '▶ TSR常駐'
+                : f.isCom
+                  ? '▶ COM起動'
+                  : '▶ BLOAD起動';
         runBinBtn.title =
           gfxMode !== null
             ? `SCREEN ${gfxMode} で BLOAD "${f.name}", S 表示します`
             : f.isRom
               ? `カートリッジROM "${f.name}" を Slot 2 に配置して INIT (${formatHex16(f.execAddr)}) から起動します`
-              : `BLOAD "${f.name}", R で即実行します`;
+              : f.isTsr
+                ? `MEMMAN 2.4 常駐ドライバ "${f.name}" をマッパーセグメントに読み込み常駐登録します`
+                : `BLOAD "${f.name}", R で即実行します`;
         runBinBtn.addEventListener('click', () => {
           this.audio.unlock();
           this.closeBinDiskModal();
-          const stub = this.buildBinLaunchStub(f.name, f.isRom);
+          const stub = this.buildBinLaunchStub(f.name, f.isRom, f.isCom, f.isTsr);
           this.loadBasicCodeIntoEditor(f.name, stub, true);
           this.showToast(
             gfxMode !== null
@@ -5608,7 +5667,11 @@ class RetroBasicDojoApp {
                 ? `「${f.name}」を MegaROM (${f.megaRomMapperLabel ?? 'ASCII8'}) 起動しました！`
                 : f.isRom
                   ? `「${f.name}」を ROM 起動しました！`
-                  : `「${f.name}」を BLOAD 起動しました！`,
+                  : f.isTsr
+                    ? `「${f.name}」を MEMMAN TSR 常駐登録しました！`
+                    : f.isCom
+                      ? `「${f.name}」を MSX-DOS (.COM) 起動しました！`
+                      : `「${f.name}」を BLOAD 起動しました！`,
             'success'
           );
         });
@@ -5977,6 +6040,8 @@ class RetroBasicDojoApp {
       buildProjectZip: () => this.buildProjectZip(),
       setPaneSizes: (col: number, row: number) => this.applyPaneSizes(col, row, true),
       resetPaneSizes: () => this.resetPaneSizes('both', false),
+      listMemmanTsrs: () => this.interpreter.listMemmanTsrs(),
+      clearMemmanTsrs: () => this.interpreter.clearMemmanTsrs(),
     };
   }
 }

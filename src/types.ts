@@ -159,6 +159,8 @@ export interface GameHandle {
   } | null;
   setPaneSizes?(col: number, row: number): void;
   resetPaneSizes?(): void;
+  listMemmanTsrs?(): Array<{ id: number; name: string; seg: number; slot: number; addr: number; sourceFile?: string }>;
+  clearMemmanTsrs?(): void;
 }
 
 declare global {
