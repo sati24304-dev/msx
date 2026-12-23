@@ -5617,7 +5617,16 @@ class RetroBasicDojoApp {
     }
 
     // Registered files into virtual disk without replacing editor
-    if (extractedArchiveCount > 0) {
+    const unrecognizedRoms = addedEntries.filter((e) => Boolean(e.unrecognizedRomReason));
+    if (unrecognizedRoms.length > 0) {
+      for (const badRom of unrecognizedRoms) {
+        this.debugLogger.warn(
+          'DISK',
+          `非対応/ヘッダなし ROM のため自動起動をスキップ: "${badRom.name}" (${badRom.bytes.length}B)`,
+          { detail: badRom.unrecognizedRomReason }
+        );
+      }
+    } else if (extractedArchiveCount > 0) {
       this.debugLogger.warn(
         'DISK',
         `自動起動できる .BAS / .BIN / .ROM / .COM が見つかりませんでした（${addedEntries.length}件登録）`,
@@ -5625,6 +5634,14 @@ class RetroBasicDojoApp {
       );
     }
     this.audio.playRenumChime();
+    if (unrecognizedRoms.length > 0) {
+      const firstBad = unrecognizedRoms[0];
+      this.showToast(
+        `「${firstBad.name}」は MSX カートリッジROM ("AB"ヘッダ) が見つからないため自動起動できませんでした（仮想ディスクへ登録済）`,
+        'error'
+      );
+      return;
+    }
     if (addedEntries.length === 1) {
       const entry = addedEntries[0];
       const detail = entry.isRom && entry.isMegaRom

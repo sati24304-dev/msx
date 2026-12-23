@@ -511,7 +511,7 @@ export class Z80Cpu {
    * Invokes an MSX BIOS interrupt hook (e.g. H.TIMI at &HFD9F) on a 60Hz VSync tick,
    * saving and restoring all CPU registers like MSX BIOS KEYINT (&H0038).
    */
-  public runInterruptHook(hookAddr: number, maxSteps = 25_000): Z80SliceResult {
+  public runInterruptHook(hookAddr: number, maxSteps = 250_000): Z80SliceResult {
     const savedA = this.a;
     const savedF = this.f;
     const savedB = this.b;

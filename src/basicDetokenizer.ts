@@ -882,6 +882,28 @@ export function detokenizeMsxBasic(bytes: Uint8Array, options?: DetokenizeOption
         continue;
       }
 
+      // MSX-BASIC tokenizes INTERVAL as INT (0xFF 0x85) + "ER" + VAL (0xFF 0x94)
+      if (
+        b === 0xff &&
+        pos + 4 < bytes.byteLength &&
+        bytes[pos] === 0x85 &&
+        (bytes[pos + 1] === 0x45 || bytes[pos + 1] === 0x65) &&
+        (bytes[pos + 2] === 0x52 || bytes[pos + 2] === 0x72) &&
+        bytes[pos + 3] === 0xff &&
+        bytes[pos + 4] === 0x94
+      ) {
+        flushLiteral();
+        pos += 5;
+        if (/[A-Za-z0-9_$%!#]$/.test(out)) {
+          out += ' ';
+        }
+        out += 'INTERVAL';
+        if (isNextByteWordStart(pos)) {
+          out += ' ';
+        }
+        continue;
+      }
+
       // Extended 2-byte function tokens (0xFF + sub-token)
       if (b === 0xff && pos < bytes.byteLength) {
         flushLiteral();
@@ -895,6 +917,20 @@ export function detokenizeMsxBasic(bytes: Uint8Array, options?: DetokenizeOption
           if (/[A-Za-z]$/.test(kw) && isNextByteWordStart(pos)) {
             out += ' ';
           }
+        }
+        continue;
+      }
+
+      // MSX-BASIC tokenizes MAXFILES as MAX (0xCD) + FILES (0xB7)
+      if (b === 0xcd && pos < bytes.byteLength && bytes[pos] === 0xb7) {
+        flushLiteral();
+        pos += 1;
+        if (/[A-Za-z0-9_$%!#]$/.test(out)) {
+          out += ' ';
+        }
+        out += 'MAXFILES';
+        if (isNextByteWordStart(pos)) {
+          out += ' ';
         }
         continue;
       }

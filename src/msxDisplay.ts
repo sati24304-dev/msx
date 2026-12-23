@@ -5493,6 +5493,134 @@ export class MsxDisplay {
     this.lastGfxY = gy;
   }
 
+  /**
+   * MSX1/MSX2 BIOS GRPPRT (&H008D Main ROM / &H0089 Sub-ROM):
+   * Plots a single 8x8 MSX ROM font character code at (x, y) onto the active graphics page
+   * using the given color (ATRBYT) and MSX2 logical operation (LOGOPR).
+   * Only 1-bits of the glyph are drawn so existing background graphics remain intact.
+   * Returns the updated graphic cursor { x, y }.
+   */
+  public putGraphicCharCode(
+    x: number,
+    y: number,
+    charCode: number,
+    color: number,
+    op: LogicalOp = 'PSET',
+    rawGlyph = false
+  ): { x: number; y: number } {
+    const code = charCode & 0xff;
+    const pixelStep = this.screenMode === 3 ? 4 : 1;
+    const charW = 8 * pixelStep;
+    const charH = 8 * pixelStep;
+    const pageH = this.getGfxPageHeight();
+    let gx = Math.round(x);
+    let gy = Math.round(y);
+
+    if (!rawGlyph) {
+      if (code === 0x0d) {
+        gx = 0;
+        this.lastGfxX = gx;
+        this.lastGfxY = gy;
+        return { x: gx, y: gy };
+      }
+      if (code === 0x0a) {
+        gy += charH;
+        if (gy >= pageH) gy = 0;
+        this.lastGfxX = gx;
+        this.lastGfxY = gy;
+        return { x: gx, y: gy };
+      }
+      if (code === 0x0b) {
+        gx = 0;
+        gy = 0;
+        this.lastGfxX = gx;
+        this.lastGfxY = gy;
+        return { x: gx, y: gy };
+      }
+      if (code === 0x08) {
+        gx = Math.max(0, gx - charW);
+        this.lastGfxX = gx;
+        this.lastGfxY = gy;
+        return { x: gx, y: gy };
+      }
+      if (code === 0x09) {
+        const tabStep = charW * 8;
+        gx = (Math.floor(gx / tabStep) + 1) * tabStep;
+        if (gx >= this.gfxWidth) {
+          gx = 0;
+          gy += charH;
+          if (gy >= pageH) gy = 0;
+        }
+        this.lastGfxX = gx;
+        this.lastGfxY = gy;
+        return { x: gx, y: gy };
+      }
+      if (code < 0x20) {
+        this.lastGfxX = gx;
+        this.lastGfxY = gy;
+        return { x: gx, y: gy };
+      }
+    }
+
+    if (gx + charW > this.gfxWidth && gx > 0) {
+      gx = 0;
+      gy += charH;
+      if (gy >= pageH) gy = 0;
+    }
+
+    const c = this.normalizeColorCode(color);
+    const page = this.gfxPages[this.activePage];
+    const glyph = BUILTIN_FONT_ROWS[code];
+
+    this.invalidateGraphicTextOverlays(this.activePage, gx, gy, charW, charH);
+
+    if (glyph) {
+      for (let row = 0; row < 8; row++) {
+        const patByte = glyph[row];
+        if (patByte === 0) continue;
+        for (let col = 0; col < 8; col++) {
+          if ((patByte & (0x80 >> col)) === 0) continue;
+          const px = gx + col * pixelStep;
+          const py = gy + row * pixelStep;
+          if (px < 0 || px >= this.gfxWidth || py < 0 || py >= pageH) continue;
+          if (pixelStep === 4) {
+            const bx = px & ~3;
+            const by = py & ~3;
+            const maxDy = Math.min(4, pageH - by);
+            const maxDx = Math.min(4, this.gfxWidth - bx);
+            for (let dy = 0; dy < maxDy; dy++) {
+              const rowOff = (by + dy) * this.gfxWidth + bx;
+              for (let dx = 0; dx < maxDx; dx++) {
+                this.applyLogicalPixel(page, rowOff + dx, c, op);
+              }
+            }
+          } else {
+            const idx = py * this.gfxWidth + px;
+            this.applyLogicalPixel(page, idx, c, op);
+            if (this.screenMode >= 5) {
+              this.syncBitmapPixelToVram(
+                this.activePage,
+                px,
+                py,
+                page[idx] >= 0 ? page[idx] : this.bgColor
+              );
+            }
+          }
+        }
+      }
+    }
+
+    gx += charW;
+    if (gx >= this.gfxWidth) {
+      gx = 0;
+      gy += charH;
+      if (gy >= pageH) gy = 0;
+    }
+    this.lastGfxX = gx;
+    this.lastGfxY = gy;
+    return { x: gx, y: gy };
+  }
+
   private kanjiCanvas: HTMLCanvasElement | null = null;
   private kanjiCtx: CanvasRenderingContext2D | null = null;
   private kanjiBitmapCache = new Map<string, Uint16Array>();

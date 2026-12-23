@@ -34,6 +34,8 @@ export interface VirtualBinFile {
   megaRomDetectionReason?: string;
   /** File offset where the "AB" cartridge signature was found (0x0000 or 0x4000), or -1 */
   romHeaderOffset?: number;
+  /** Explanation when a .ROM/.MX1/.MX2 file lacks a valid MSX "AB" cartridge header */
+  unrecognizedRomReason?: string;
   startAddr: number;
   endAddr: number;
   execAddr: number;
@@ -364,14 +366,18 @@ export function parseBinFile(
     } else if (hasAbAt0) {
       // 8KB / 16KB / 32KB standard MSX cartridge ROM with "AB" at file offset 0x0000
       const initAddr = bytes[2] | (bytes[3] << 8);
+      const stmtAddr = bytes[4] | (bytes[5] << 8);
+      const devAddr = bytes[6] | (bytes[7] << 8);
+      const textAddr = bytes[8] | (bytes[9] << 8);
+      const primaryVec = initAddr || textAddr || stmtAddr || devAddr;
       let startAddr = 0x4000;
       if (bytes.length <= 0x4000) {
-        if (initAddr >= 0x8000 && initAddr < 0xc000) {
+        if (primaryVec >= 0x8000 && primaryVec < 0xc000) {
           startAddr = 0x8000;
-        } else if (initAddr > 0x0000 && initAddr < 0x4000) {
+        } else if (primaryVec > 0x0000 && primaryVec < 0x4000) {
           startAddr = 0x0000;
         }
-      } else if (initAddr > 0x0000 && initAddr < 0x4000) {
+      } else if (primaryVec > 0x0000 && primaryVec < 0x4000) {
         startAddr = 0x0000;
       }
       const endAddr = Math.min(0xffff, startAddr + Math.max(0, bytes.length - 1));
@@ -394,10 +400,18 @@ export function parseBinFile(
         payloadLength: bytes.length,
       };
     } else if (hasAbAt4000) {
-      // 32KB cartridge ROM with "AB" header placed in Page 2 (file offset 0x4000 -> memory 0x8000)
+      // 32KB cartridge ROM with "AB" header at file offset 0x4000:
+      // - Page 0+1 (0x0000..0x7FFF, "AB" at 0x4000) when vectors point into 0x4000..0x7FFF
+      // - Page 1+2 (0x4000..0xBFFF, "AB" at 0x8000) otherwise
       const initAddr = bytes[0x4002] | (bytes[0x4003] << 8);
-      const startAddr = 0x4000;
+      const stmtAddr = bytes[0x4004] | (bytes[0x4005] << 8);
+      const devAddr = bytes[0x4006] | (bytes[0x4007] << 8);
+      const textAddr = bytes[0x4008] | (bytes[0x4009] << 8);
+      const primaryVec = initAddr || textAddr || stmtAddr || devAddr;
+      const isPage01 = primaryVec >= 0x4000 && primaryVec < 0x8000;
+      const startAddr = isPage01 ? 0x0000 : 0x4000;
       const endAddr = Math.min(0xffff, startAddr + Math.max(0, bytes.length - 1));
+      const fallbackExec = isPage01 ? 0x4000 : 0x8000;
       return {
         name,
         relativePath,
@@ -410,11 +424,52 @@ export function parseBinFile(
         romHeaderOffset: 0x4000,
         startAddr,
         endAddr,
-        execAddr: initAddr || 0x8000,
+        execAddr: initAddr || fallbackExec,
         payloadOffset: 0,
         payloadLength: bytes.length,
       };
     }
+
+    // .ROM / .MX1 / .MX2 <= 64KB without an MSX "AB" header at 0x0000 or 0x4000:
+    // likely a non-MSX platform ROM (e.g. Sega Master System, ColecoVision, system/firmware ROM)
+    // or a non-standard headerless image that cannot boot as a standard MSX cartridge.
+    let unrecognizedRomReason =
+      'MSX カートリッジROM の "AB" ヘッダが &H0000 / &H4000 に見つかりません（他機種向けROMまたは特殊フォーマット）';
+    if (bytes.length >= 0x7ff8) {
+      const tmr = String.fromCharCode(
+        bytes[0x7ff0],
+        bytes[0x7ff1],
+        bytes[0x7ff2],
+        bytes[0x7ff3],
+        bytes[0x7ff4],
+        bytes[0x7ff5],
+        bytes[0x7ff6],
+        bytes[0x7ff7]
+      );
+      if (tmr === 'TMR SEGA') {
+        unrecognizedRomReason =
+          'Sega Master System / Game Gear 用 ROM ("TMR SEGA" ヘッダ検出) のため MSX では起動できません';
+      }
+    }
+    if (bytes.length >= 2 && bytes[0] === 0x43 && bytes[1] === 0x44) {
+      unrecognizedRomReason =
+        'MSX SUB-ROM / 拡張ROM ("CD" ヘッダ) のため単独のカートリッジとしては起動できません';
+    }
+    const startAddr = DEFAULT_RAW_LOAD_ADDR;
+    const endAddr = Math.min(0xffff, startAddr + Math.max(0, bytes.length - 1));
+    return {
+      name,
+      relativePath,
+      fileKind: 'bin',
+      bytes,
+      hasMsxHeader: false,
+      unrecognizedRomReason,
+      startAddr,
+      endAddr,
+      execAddr: startAddr,
+      payloadOffset: 0,
+      payloadLength: bytes.length,
+    };
   }
 
   if (!isTextExt && /\.COM$/i.test(name)) {
@@ -687,7 +742,7 @@ export function selectMainBinFile(
   archiveBaseName?: string
 ): VirtualBinFile | null {
   const bins = files.filter(
-    (f) => f.fileKind === 'bin' && !NON_EXECUTABLE_ASSET_EXT_RE.test(f.name)
+    (f) => f.fileKind === 'bin' && !NON_EXECUTABLE_ASSET_EXT_RE.test(f.name) && !f.unrecognizedRomReason
   );
   if (bins.length === 0) return null;
 
