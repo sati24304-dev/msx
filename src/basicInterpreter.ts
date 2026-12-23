@@ -160,6 +160,7 @@ const MSX_BIOS_NAMES: Record<number, string> = {
   0x0177: 'NWRVRM',
   0x0180: 'CHGCPU',
   0x0183: 'GETCPU',
+  0x01ad: 'NEWPAD',
   // MSX1 Main BIOS ROM internal entry points called directly by some MSX1 machine-code routines
   0x07cd: 'WRTVRM (MSX1 ROM)',
   // MSX1 Main ROM MATH-PACK routines (called directly by MSX-BACON / compiled BASIC binaries)
@@ -472,6 +473,8 @@ interface ActiveZ80Task {
   totalSteps: number;
   frames: number;
   loggedStall: boolean;
+  lastSnapDp?: number;
+  dpChangedAtFrame?: number;
   mode: 'usr' | 'stmt' | 'asm';
   usrLine?: number;
   usrStmt?: number;
@@ -765,6 +768,12 @@ export class BasicInterpreter {
   private mouseAccumY2 = 0;
   private mouseLatchX2 = 0;
   private mouseLatchY2 = 0;
+  // Direct PSG R#15/R#14 MSX Mouse 4-nibble strobe protocol state (Port 1 & Port 2)
+  private psgMousePhase: [number, number] = [0, 0];
+  private psgMousePrevPin8: [number, number] = [0, 0];
+  private psgMouseLastToggleStep: [number, number] = [0, 0];
+  private psgMouseLatchedNegX: [number, number] = [0, 0];
+  private psgMouseLatchedNegY: [number, number] = [0, 0];
 
   // Pacing control for tight STICK/STRIG/PUTSPRITE/graphics/COLOR/SOUND loops
   private pollCooldownFrames = 0;
@@ -1613,6 +1622,11 @@ export class BasicInterpreter {
     this.mouseAccumY2 = 0;
     this.mouseLatchX2 = 0;
     this.mouseLatchY2 = 0;
+    this.psgMousePhase = [0, 0];
+    this.psgMousePrevPin8 = [0, 0];
+    this.psgMouseLastToggleStep = [0, 0];
+    this.psgMouseLatchedNegX = [0, 0];
+    this.psgMouseLatchedNegY = [0, 0];
   }
 
   private getStickDirection(id: number): number {
@@ -1729,6 +1743,10 @@ export class BasicInterpreter {
     const id = Math.floor(n);
     // Touchpad (Port 1: 0..3, Port 2: 4..7) & Lightpen (8..11)
     if (id === 0 || id === 4 || id === 8 || id === 3 || id === 7 || id === 11) {
+      if (id === 0 || id === 4 || id === 8) {
+        this.ram[0xfc9d] = this.padX & 0xff; // PADX
+        this.ram[0xfc9c] = this.padY & 0xff; // PADY
+      }
       const pressed = this.padPressed || this.getStrigState(1, true);
       return pressed ? -1 : 0;
     }
@@ -1745,6 +1763,8 @@ export class BasicInterpreter {
       this.mouseLatchY1 = dy;
       this.mouseAccumX1 -= dx;
       this.mouseAccumY1 -= dy;
+      this.ram[0xfc9d] = dx & 0xff; // PADX
+      this.ram[0xfc9c] = dy & 0xff; // PADY
       return -1;
     }
     if (id === 13) return this.mouseLatchX1;
@@ -1758,6 +1778,8 @@ export class BasicInterpreter {
       this.mouseLatchY2 = dy;
       this.mouseAccumX2 -= dx;
       this.mouseAccumY2 -= dy;
+      this.ram[0xfc9d] = dx & 0xff; // PADX
+      this.ram[0xfc9c] = dy & 0xff; // PADY
       return -1;
     }
     if (id === 17) return this.mouseLatchX2;
@@ -2260,6 +2282,43 @@ export class BasicInterpreter {
     }
   }
 
+  /**
+   * Detects whether an MSX BASIC program uses the International MSX1 graphic charset
+   * (0x01..0x10 = ☺☻♥♦♣♠•◘..., 0x1D..0x1F = ╱╲╳) rather than the Japanese kanji/kana
+   * charset (月火水木...年... / hiragana / katakana).
+   */
+  private detectInternationalCharset(source: string): boolean {
+    // Any fullwidth Japanese hiragana, katakana, or CJK kanji -> Japanese charset
+    if (/[\u3040-\u309f\u30a0-\u30ff\u4e00-\u9fff]/.test(source)) {
+      return false;
+    }
+    // 3+ distinct halfwidth katakana characters (e.g. ｽｺｱ, ｹﾞｰﾑ) -> Japanese charset
+    const kataSet = new Set<number>();
+    let hasGraphicEscape = false;
+    let hasHighGraphicTile = false;
+    for (let i = 0; i < source.length; i++) {
+      const code = source.charCodeAt(i);
+      if (code >= 0xff61 && code <= 0xff9f) {
+        kataSet.add(code);
+        if (code === 0xff83) hasHighGraphicTile = true; // 0xC3 (ﾃ / graphic block)
+        if (kataSet.size >= 3) return false;
+      } else if (code === 0x01 && i + 1 < source.length) {
+        const next = source.charCodeAt(i + 1);
+        if (next >= 0x40 && next <= 0x5f) {
+          hasGraphicEscape = true;
+        }
+      }
+    }
+    if (hasGraphicEscape || hasHighGraphicTile) {
+      return true;
+    }
+    // Also detect explicit CHR$(1) graphic escape usage in non-Japanese programs
+    if (/\bCHR\$\s*\(\s*1\s*\)/i.test(source)) {
+      return true;
+    }
+    return false;
+  }
+
   public run(source: string): void {
     this.runToken++;
     this.pausedFromStatus = null;
@@ -2269,6 +2328,7 @@ export class BasicInterpreter {
     this.callbacks.onInputResolved();
 
     this.resetRuntimeState();
+    this.display.setInternationalCharset(this.detectInternationalCharset(source));
     if (this.display.screenMode !== 1 || this.display.hasCustomVram()) {
       this.display.setScreen(1);
     } else if ((this.display.getVdp(1) & 0x40) === 0) {
@@ -5414,8 +5474,15 @@ export class BasicInterpreter {
     if (this.isKeyiHookInstalled()) {
       this.runKeyiHook();
     }
+    if (ie0Enabled) {
+      // Authentic MSX BIOS KEYINT (&H0038) reads VDP S#0 into STATFL (&HF3E7) on every VBlank
+      // (clearing VDP S#0's collision latch) even when H.KEYI and H.TIMI hooks are inactive (RET).
+      const spriteHit =
+        this.display.consumeSpriteCollisionLatch() || this.display.checkSpriteCollision();
+      this.ram[0xf3e7] = 0x80 | (spriteHit ? 0x20 : 0x00);
+    }
     if (this.isTimiHookInstalled() && ie0Enabled) {
-      this.runTimiHook();
+      this.runTimiHook(false);
     }
     this.stepBiosMusicQueue();
     if (this.activeZ80Task) {
@@ -5524,8 +5591,12 @@ export class BasicInterpreter {
     return op !== 0xc9 && op !== 0x00;
   }
 
-  private runTimiHook(): void {
-    this.ram[0xf3e7] = 0x80; // STATFL: VBlank status
+  private runTimiHook(updateStatfl = true): void {
+    if (updateStatfl) {
+      const spriteHit =
+        this.display.consumeSpriteCollisionLatch() || this.display.checkSpriteCollision();
+      this.ram[0xf3e7] = 0x80 | (spriteHit ? 0x20 : 0x00); // STATFL: VBlank + sprite collision status
+    }
     this.display.resetVdpLatch();
     const savedPrimary = this.primarySlotReg;
     const savedSec = this.secondarySlotRegs.slice();
@@ -6350,17 +6421,44 @@ export class BasicInterpreter {
       return;
     }
 
-    // Non-intrusive diagnostic snapshot if a Z80 routine runs > 3s without returning
-    if (!task.loggedStall && task.frames >= 180) {
+    // Non-intrusive diagnostic snapshot if a Z80 routine runs > 3s without returning,
+    // plus one follow-up snapshot 3s after switching to a new display page (e.g. SETPAG DP=1).
+    const curDp = this.display.displayPage;
+    if (task.loggedStall && task.lastSnapDp !== undefined && curDp !== task.lastSnapDp) {
+      if (task.dpChangedAtFrame === undefined) {
+        task.dpChangedAtFrame = task.frames;
+      }
+    }
+    const shouldLogInitial = !task.loggedStall && task.frames >= 180;
+    const shouldLogPostPageSwitch =
+      task.loggedStall &&
+      task.dpChangedAtFrame !== undefined &&
+      task.frames - task.dpChangedAtFrame >= 180;
+    if (shouldLogInitial || shouldLogPostPageSwitch) {
       task.loggedStall = true;
+      task.lastSnapDp = curDp;
+      task.dpChangedAtFrame = undefined;
       const pc = this.z80.pc & 0xffff;
       const op0 = this.z80.read8(pc).toString(16).toUpperCase().padStart(2, '0');
       const op1 = this.z80.read8((pc + 1) & 0xffff).toString(16).toUpperCase().padStart(2, '0');
       const op2 = this.z80.read8((pc + 2) & 0xffff).toString(16).toUpperCase().padStart(2, '0');
       const satBase = this.display.getSpriteAttrBase();
-      const satHex = Array.from({ length: 8 }, (_, i) =>
+      const satHex = Array.from({ length: 32 }, (_, i) =>
         this.display.vpeek128(satBase + i).toString(16).toUpperCase().padStart(2, '0')
       ).join(' ');
+      const codeStart = (pc - 16) & 0xffff;
+      const codeHex = Array.from({ length: 48 }, (_, i) =>
+        this.z80.read8((codeStart + i) & 0xffff).toString(16).toUpperCase().padStart(2, '0')
+      ).join('');
+      const sp = this.z80.sp & 0xffff;
+      const stkWords = Array.from({ length: 4 }, (_, i) => {
+        const a = (sp + i * 2) & 0xffff;
+        const w = this.z80.read8(a) | (this.z80.read8((a + 1) & 0xffff) << 8);
+        return hex16(w);
+      }).join(' ');
+      const cloc = (this.ram[0xf92a] | (this.ram[0xf92b] << 8)) & 0xffff;
+      const cmask = this.ram[0xf92c] & 0xff;
+      const clocVram = this.display.vpeek(this.getActiveVramBankBit(cloc) | cloc);
       const palParts: string[] = [];
       for (let i = 0; i < 16; i++) {
         const pe = this.display.getPaletteEntry(i);
@@ -6373,9 +6471,14 @@ export class BasicInterpreter {
             ).join(' ')} CT[2DF0]=${this.display.vpeek128(0x2df0).toString(16).toUpperCase().padStart(2, '0')}/${this.display.vpeek128(0x2e00).toString(16).toUpperCase().padStart(2, '0')}`
           : '';
       const [p0Nz, p1Nz, p2Nz, p3Nz] = this.display.getVramPageNonZeroCounts();
+      const jiffy = this.ram[0xfc9e] | (this.ram[0xfc9f] << 8);
+      const traceStr = this.z80
+        .getRecentTrace(6)
+        .map((t) => `${hex16(t.pc)}:${t.bytes.map((b) => b.toString(16).toUpperCase().padStart(2, '0')).join('')}`)
+        .join(' ');
       const vdpSummary =
         `SCR=${this.display.screenMode} EXT=${this.display.isVramExtendedColor() ? 1 : 0} ` +
-        `DP=${this.display.displayPage} AP=${this.display.activePage} ACPAGE=${this.ram[0xfaf6]} ` +
+        `DP=${curDp} AP=${this.display.activePage} ACPAGE=${this.ram[0xfaf6]} ` +
         `VRAM_NZ=[P0:${p0Nz} P1:${p1Nz} P2:${p2Nz} P3:${p3Nz}] ` +
         `R0=${hex8(this.display.getVdp(0))} R1=${hex8(this.display.getVdp(1))} R2=${hex8(this.display.getVdp(2))} ` +
         `R3=${hex8(this.display.getVdp(3))} R4=${hex8(this.display.getVdp(4))} R5=${hex8(this.display.getVdp(5))} ` +
@@ -6385,15 +6488,20 @@ export class BasicInterpreter {
         `PAL=[${palParts.join(' ')}]${pntSample} ` +
         `KEYI=${this.isKeyiHookInstalled() ? hex8(this.ram[0xfd9a]) : 'OFF'} ` +
         `TIMI=${this.isTimiHookInstalled() ? hex8(this.ram[0xfd9f]) : 'OFF'} ` +
+        `STATFL=${hex8(this.ram[0xf3e7])} JIFFY=${hex16(jiffy)} ` +
+        `CLOC=${hex16(cloc)}(${hex8(clocVram)}) CMASK=${hex8(cmask)} ` +
         `SAT[${hex16(satBase)}]=[${satHex}]`;
+      const phaseLabel = shouldLogPostPageSwitch
+        ? `DP=${curDp} 切替後3秒経過`
+        : '3秒経過';
       this.debugLog.info(
         'Z80',
-        `${task.callerLabel} 実行継続中 (3秒経過 / ${task.totalSteps} steps)`,
+        `${task.callerLabel} 実行継続中 (${phaseLabel} / ${task.totalSteps} steps)`,
         {
           pc,
           step: task.totalSteps,
-          detail: `SP=${hex16(this.z80.sp)} A=${hex8(this.z80.a)} HL=${hex16(this.z80.hl)} DE=${hex16(this.z80.de)} BC=${hex16(this.z80.bc)} &HA8=${hex8(this.primarySlotReg)} IFF1=${this.z80.iff1 ? 1 : 0} OP=${op0} ${op1} ${op2} | ${vdpSummary}`,
-          dedupeKey: `z80-running-snap|${task.addr}`,
+          detail: `SP=${hex16(sp)} STK=[${stkWords}] A=${hex8(this.z80.a)} HL=${hex16(this.z80.hl)} DE=${hex16(this.z80.de)} BC=${hex16(this.z80.bc)} IX=${hex16(this.z80.ix)} IY=${hex16(this.z80.iy)} &HA8=${hex8(this.primarySlotReg)} IFF1=${this.z80.iff1 ? 1 : 0}${this.waitingForBlockingKey ? ' WAITKEY=1' : ''} OP=${op0} ${op1} ${op2} CODE[${hex16(codeStart)}]=${codeHex} TRACE=[${traceStr}] | ${vdpSummary}`,
+          dedupeKey: `z80-running-snap|${task.addr}|dp${curDp}`,
         }
       );
     }
@@ -6440,14 +6548,24 @@ export class BasicInterpreter {
     }
   }
 
-  private getActiveVramBankBit(): number {
+  private getActiveVramBankBit(vramAddr16?: number): number {
     const acpage = this.ram[0xfaf6] & 0x03;
     if (this.display.screenMode >= 7) {
       return (acpage & 0x01) << 16;
     }
     if (this.display.screenMode >= 5) {
-      // MSX2 SCREEN 5/6: 4 pages of 32KB (0x08000) each; ORing (acpage << 15) with HL
-      // supports both page-relative HL (0000h..7FFFh with ACPAGE 0..3) and 64KB-window HL (8000h..FFFFh with ACPAGE 0/2).
+      // MSX2 SCREEN 5/6:
+      // Sprite/palette tables (&H7400..&H7FFF) reside in Page 0 (A15=0); never OR bit 15
+      // when ACPAGE=1/3 so NWRVRM/NRDVRM/NSTWRT/NSETRD to SAT (&H7600) or SPT (&H7800)
+      // while ACPAGE=1 still target &H07600/&H07800 instead of &H0F600/&H0F800.
+      if (vramAddr16 !== undefined) {
+        const a16 = vramAddr16 & 0xffff;
+        if (a16 >= 0x7400 && a16 < 0x8000) {
+          return ((acpage >> 1) & 0x01) << 16;
+        }
+      }
+      // For bitmap addresses (&H0000..&H73FF), ORing (acpage << 15) supports both
+      // page-relative HL (&H0000..&H73FF with ACPAGE 0..3) and 64KB-window HL (&H8000..&HFFFF).
       return (acpage & 0x03) << 15;
     }
     return 0;
@@ -6756,6 +6874,7 @@ export class BasicInterpreter {
     const parsed = this.parseProgram(fixResult.code);
     if (parsed.lines.length === 0) return false;
 
+    this.display.setInternationalCharset(this.detectInternationalCharset(source));
     this.program = parsed.lines;
     this.dataPool = parsed.dataPool;
     this.lineIndexMap.clear();
@@ -8203,21 +8322,104 @@ export class BasicInterpreter {
   }
 
   /**
+   * Tracks MSX Mouse pin-8 strobe transitions on PSG Register 15 (bit 4 = Port 1, bit 5 = Port 2).
+   * Real MSX mice latch (-dx, -dy) on a rising edge (0 -> 1) after idle/timeout and shift out
+   * four 4-bit nibbles (X_hi, X_lo, Y_hi, Y_lo) on subsequent toggles within ~1.5ms.
+   */
+  private onPsgReg15Write(val: number): void {
+    const step = this.z80.stepCount;
+    // Real MSX mouse strobe timeout is ~1.5ms (~5370 T-states; allow 1000 steps including CALSLT/WRTPSG overhead)
+    const timeoutSteps = 1000;
+    for (let port = 0; port < 2; port++) {
+      const pin8 = (val >> (4 + port)) & 1;
+      const prev = this.psgMousePrevPin8[port];
+      this.psgMousePrevPin8[port] = pin8;
+      if (pin8 === prev) continue;
+
+      const elapsed = step - this.psgMouseLastToggleStep[port];
+      const timedOut = elapsed < 0 || elapsed > timeoutSteps;
+      this.psgMouseLastToggleStep[port] = step;
+
+      // After completing all 4 nibbles (phase 4), a subsequent rising edge after >150 instructions
+      // begins a fresh 4-nibble mouse packet instead of desynchronizing into phase 5.
+      const startNewPacket =
+        this.psgMousePhase[port] === 0 ||
+        timedOut ||
+        (this.psgMousePhase[port] === 4 && pin8 === 1 && elapsed > 150);
+
+      if (startNewPacket) {
+        if (pin8 === 1) {
+          // Rising edge starts 4-nibble mouse packet: latch (-dx, -dy)
+          const rawX = port === 0 ? this.mouseAccumX1 : this.mouseAccumX2;
+          const rawY = port === 0 ? this.mouseAccumY1 : this.mouseAccumY2;
+          const dx = Math.max(-127, Math.min(127, Math.round(rawX)));
+          const dy = Math.max(-127, Math.min(127, Math.round(rawY)));
+          if (port === 0) {
+            this.mouseAccumX1 -= dx;
+            this.mouseAccumY1 -= dy;
+          } else {
+            this.mouseAccumX2 -= dx;
+            this.mouseAccumY2 -= dy;
+          }
+          this.psgMouseLatchedNegX[port] = (-dx) & 0xff;
+          this.psgMouseLatchedNegY[port] = (-dy) & 0xff;
+          this.psgMousePhase[port] = 1;
+          this.polledMouseThisStep = true;
+        } else {
+          this.psgMousePhase[port] = 0;
+        }
+      } else if (this.psgMousePhase[port] < 5) {
+        this.psgMousePhase[port]++;
+        this.polledMouseThisStep = true;
+      } else {
+        this.psgMousePhase[port] = 0;
+      }
+    }
+  }
+
+  /**
    * MSX AY-3-8910 PSG Register 14 (I/O Port A, active-low: 0=pressed, 1=released).
    * PSG Register 15 bit 6 selects joystick port 1 (0) or port 2 (1).
    * Bits: 0=Up, 1=Down, 2=Left, 3=Right, 4=Trigger A, 5=Trigger B, 6..7=1.
+   * When PSG Register 15 pin-8 strobe is actively cycling (MSX Mouse protocol),
+   * bits 0..3 return the latched mouse delta nibbles while bits 4..5 remain mouse buttons.
    */
   private readPsgJoypadPort(): number {
-    const port2 = (this.audio.getPsgRegister(15) & 0x40) !== 0;
+    const r15 = this.audio.getPsgRegister(15);
+    const port2 = (r15 & 0x40) !== 0;
+    const port = port2 ? 1 : 0;
+    const trigA = port2
+      ? this.pad2TrigA || this.mouseLeftPressed || this.pendingMouseLeftTap
+      : this.pad1TrigA ||
+        this.keyStrigPressed ||
+        this.pendingStrigTap ||
+        this.mouseLeftPressed ||
+        this.pendingMouseLeftTap;
+    const trigB = port2
+      ? this.pad2TrigB || this.mouseRightPressed || this.pendingMouseRightTap
+      : this.pad1TrigB ||
+        this.keyStrigBPressed ||
+        this.pendingStrigBTap ||
+        this.mouseRightPressed ||
+        this.pendingMouseRightTap;
+
+    const phase = this.psgMousePhase[port];
+    const elapsed = this.z80.stepCount - this.psgMouseLastToggleStep[port];
+    if (phase >= 1 && phase <= 5 && elapsed >= 0 && elapsed <= 1000) {
+      let nibble = 0x00;
+      if (phase === 1) nibble = (this.psgMouseLatchedNegX[port] >> 4) & 0x0f;
+      else if (phase === 2) nibble = this.psgMouseLatchedNegX[port] & 0x0f;
+      else if (phase === 3) nibble = (this.psgMouseLatchedNegY[port] >> 4) & 0x0f;
+      else if (phase === 4) nibble = this.psgMouseLatchedNegY[port] & 0x0f;
+      let mask = 0xf0 | nibble;
+      if (trigA) mask &= ~0x10;
+      if (trigB) mask &= ~0x20;
+      return mask;
+    }
+
     const dir = port2
       ? this.getRawStickDirection(2)
       : this.getRawStickDirection(1) || this.getRawStickDirection(0);
-    const trigA = port2
-      ? this.pad2TrigA
-      : this.pad1TrigA || this.keyStrigPressed || this.pendingStrigTap;
-    const trigB = port2
-      ? this.pad2TrigB
-      : this.pad1TrigB || this.keyStrigBPressed || this.pendingStrigBTap;
     let mask = 0xff;
     if (dir === 1 || dir === 2 || dir === 8) mask &= ~0x01; // Up
     if (dir === 4 || dir === 5 || dir === 6) mask &= ~0x02; // Down
@@ -8800,6 +9002,9 @@ export class BasicInterpreter {
           ? Math.max(0, this.z80.stepCount - this.z80RasterSliceStartStep)
           : undefined;
         this.audio.setPsgRegister(this.psgRegLatch, v, stepOff);
+        if (this.psgRegLatch === 15) {
+          this.onPsgReg15Write(v);
+        }
         break;
       }
       case 0xa8:
@@ -8934,9 +9139,19 @@ export class BasicInterpreter {
         return 0x00;
       case 0x002d:
         return 0x02;
-      case 0x00b5: // CLS
-      case 0x00c9: // CHGCLR
-      case 0x00cd: // CHGMDP
+      case 0x0085: // DOGRPH (LINE)
+      case 0x0089: // GRPPRT
+      case 0x008d: // SCALXY
+      case 0x0091: // MAPXYC
+      case 0x0095: // READC
+      case 0x0099: // SETC
+      case 0x009d: // NSETCX
+      case 0x00a1: // GTASPC
+      case 0x00a5: // PNTINI
+      case 0x00a9: // SCANR
+      case 0x00ad: // SCANL
+      case 0x00c9: // NVBXLN (box outline)
+      case 0x00cd: // NVBXFL (filled box)
       case 0x00d1: // CHGMOD
       case 0x00d5: // INITXT
       case 0x00d9: // INIT32
@@ -8950,11 +9165,17 @@ export class BasicInterpreter {
       case 0x00f9: // CALPAT
       case 0x00fd: // CALATR
       case 0x0101: // GSPSIZ
+      case 0x0105: // GETPAT
       case 0x0109: // NWRVRM
       case 0x010b: // KNJPRT
       case 0x010d: // NRDVRM
       case 0x0111: // CHGCLR (MSX2 Sub-ROM)
-      case 0x0115: // SETPAG (legacy alias)
+      case 0x0115: // CLSSUB (MSX2 Sub-ROM)
+      case 0x0119: // DSPFNK
+      case 0x011d: // WRTVDP (legacy alias)
+      case 0x0121: // VDPSTA (legacy alias)
+      case 0x012d: // WRTVDP (MSX2 Sub-ROM)
+      case 0x0131: // VDPSTA (MSX2 Sub-ROM)
       case 0x013d: // SETPAG (MSX2 Sub-ROM)
       case 0x0141: // INIPLT
       case 0x0145: // RSTPLT
@@ -8964,6 +9185,7 @@ export class BasicInterpreter {
       case 0x0191: // BLTVV
       case 0x0195: // BLTVM
       case 0x0199: // BLTMV
+      case 0x01ad: // NEWPAD
       case 0x01b5: // CHGMDP
       case 0x01f5: // REDCLK
       case 0x01f9: // WRTCLK
@@ -11752,11 +11974,308 @@ export class BasicInterpreter {
     this.visualChangedThisStep = true;
   }
 
+  private execSubRomGraphLineOrBox(cpu: Z80Cpu, boxMode?: 'B' | 'BF'): void {
+    if (this.display.screenMode < 2) return;
+    if (this.display.screenMode >= 5) {
+      this.display.setPage(undefined, this.ram[0xfaf6] & 0x03, true);
+    }
+    const toS16 = (v: number): number => (v >= 0x8000 ? v - 0x10000 : v);
+    const x1 = toS16(cpu.bc & 0xffff);
+    const y1 = toS16(cpu.de & 0xffff);
+    const x2 = toS16(this.ram[0xfcb3] | (this.ram[0xfcb4] << 8)); // GXPOS (&HFCB3)
+    const y2 = toS16(this.ram[0xfcb5] | (this.ram[0xfcb6] << 8)); // GYPOS (&HFCB5)
+    const color = this.ram[0xf3f2] & 0xff; // ATRBYT (&HF3F2)
+    const op = this.logOpFromCode(this.ram[0xfb02] & 0x0f, 'PSET'); // LOGOPR (&HFB02)
+    this.display.drawLine(x1, y1, x2, y2, color, boxMode, op);
+    this.visualChangedThisStep = true;
+    cpu.iff1 = true;
+    cpu.iff2 = true;
+  }
+
+  private execBiosScalXy(cpu: Z80Cpu): void {
+    const maxX = Math.max(0, this.display.gfxWidth - 1);
+    const maxY = Math.max(0, (this.display.screenMode >= 5 ? 256 : this.display.gfxHeight) - 1);
+    let sx = cpu.bc >= 0x8000 ? cpu.bc - 0x10000 : cpu.bc;
+    let sy = cpu.de >= 0x8000 ? cpu.de - 0x10000 : cpu.de;
+    let clipped = false;
+    if (sx < 0) { sx = 0; clipped = true; }
+    else if (sx > maxX) { sx = maxX; clipped = true; }
+    if (sy < 0) { sy = 0; clipped = true; }
+    else if (sy > maxY) { sy = maxY; clipped = true; }
+    cpu.bc = sx & 0xffff;
+    cpu.de = sy & 0xffff;
+    if (clipped) cpu.f |= FLAG_C;
+    else cpu.f &= ~FLAG_C;
+    cpu.iff1 = true;
+    cpu.iff2 = true;
+  }
+
+  private computeGraphicCursorPos(x: number, y: number): { cloc: number; cmask: number } {
+    const mode = this.display.screenMode;
+    const acpage = this.ram[0xfaf6] & 0x03;
+    if (mode === 5) {
+      // SCREEN 5 (256x212, 4bpp, 128 bytes/line, 2 pixels/byte)
+      return {
+        cloc: (((acpage & 0x01) << 15) | ((y & 0xff) << 7) | ((x & 0xff) >> 1)) & 0xffff,
+        cmask: (x & 1) === 0 ? 0xf0 : 0x0f,
+      };
+    }
+    if (mode === 6) {
+      // SCREEN 6 (512x212, 2bpp, 128 bytes/line, 4 pixels/byte)
+      return {
+        cloc: (((acpage & 0x01) << 15) | ((y & 0xff) << 7) | ((x & 0x1ff) >> 2)) & 0xffff,
+        cmask: 0xc0 >> ((x & 3) * 2),
+      };
+    }
+    if (mode === 7) {
+      // SCREEN 7 (512x212, 4bpp, 256 bytes/line, 2 pixels/byte)
+      return {
+        cloc: (((y & 0xff) << 8) | ((x & 0x1ff) >> 1)) & 0xffff,
+        cmask: (x & 1) === 0 ? 0xf0 : 0x0f,
+      };
+    }
+    if (mode >= 8) {
+      // SCREEN 8/10/11/12 (256x212, 8bpp, 256 bytes/line, 1 pixel/byte)
+      return {
+        cloc: (((y & 0xff) << 8) | (x & 0xff)) & 0xffff,
+        cmask: 0xff,
+      };
+    }
+    if (mode === 3) {
+      // SCREEN 3 (64x48 multicolor, 4x4 blocks)
+      const mltCgp = this.ram[0xf3c1] | (this.ram[0xf3c2] << 8);
+      const bx = (x >> 2) & 0x3f;
+      const by = (y >> 2) & 0x3f;
+      return {
+        cloc: (mltCgp + ((by & 0x38) << 5) + ((bx & 0x3e) << 2) + (by & 7)) & 0xffff,
+        cmask: (bx & 1) === 0 ? 0xf0 : 0x0f,
+      };
+    }
+    // SCREEN 2 / 4 (256x192, 1bpp, 8 pixels/byte)
+    const grpCgp = this.ram[0xf3cb] | (this.ram[0xf3cc] << 8);
+    return {
+      cloc: (grpCgp + ((y & 0xf8) << 5) + (x & 0xf8) + (y & 7)) & 0xffff,
+      cmask: 0x80 >> (x & 7),
+    };
+  }
+
+  private decodeGraphicCursorPos(cloc: number, cmask: number): { x: number; y: number } {
+    const mode = this.display.screenMode;
+    if (mode === 5) {
+      const off = cloc & 0x7fff;
+      const y = off >> 7;
+      const x = ((off & 0x7f) << 1) | ((cmask & 0xf0) !== 0 ? 0 : 1);
+      return { x, y };
+    }
+    if (mode === 6) {
+      const off = cloc & 0x7fff;
+      const y = off >> 7;
+      const sub = (cmask & 0xc0) !== 0 ? 0 : (cmask & 0x30) !== 0 ? 1 : (cmask & 0x0c) !== 0 ? 2 : 3;
+      const x = ((off & 0x7f) << 2) | sub;
+      return { x, y };
+    }
+    if (mode === 7) {
+      const y = (cloc >> 8) & 0xff;
+      const x = ((cloc & 0xff) << 1) | ((cmask & 0xf0) !== 0 ? 0 : 1);
+      return { x, y };
+    }
+    if (mode >= 8) {
+      return { x: cloc & 0xff, y: (cloc >> 8) & 0xff };
+    }
+    if (mode === 3) {
+      const mltCgp = this.ram[0xf3c1] | (this.ram[0xf3c2] << 8);
+      const off = (cloc - mltCgp) & 0x07ff;
+      const by = ((off >> 8) << 3) | (off & 7);
+      const bx = (((off & 0xf8) >> 2) | ((cmask & 0xf0) !== 0 ? 0 : 1)) & 0x3f;
+      return { x: bx << 2, y: by << 2 };
+    }
+    const grpCgp = this.ram[0xf3cb] | (this.ram[0xf3cc] << 8);
+    const off = (cloc - grpCgp) & 0x1fff;
+    const y = ((off >> 8) << 3) | (off & 7);
+    let bit = 0;
+    for (let i = 0; i < 8; i++) {
+      if ((cmask & (0x80 >> i)) !== 0) {
+        bit = i;
+        break;
+      }
+    }
+    const x = (off & 0xf8) | bit;
+    return { x, y };
+  }
+
+  private execBiosMapXyc(cpu: Z80Cpu): void {
+    const { cloc, cmask } = this.computeGraphicCursorPos(cpu.bc & 0xffff, cpu.de & 0xffff);
+    this.ram[0xf92a] = cloc & 0xff; // CLOC low
+    this.ram[0xf92b] = (cloc >> 8) & 0xff; // CLOC high
+    this.ram[0xf92c] = cmask & 0xff; // CMASK
+    cpu.hl = cloc;
+    cpu.a = cmask & 0xff;
+    cpu.iff1 = true;
+    cpu.iff2 = true;
+  }
+
+  private execBiosFetchC(cpu: Z80Cpu): void {
+    cpu.hl = (this.ram[0xf92a] | (this.ram[0xf92b] << 8)) & 0xffff;
+    cpu.a = this.ram[0xf92c] & 0xff;
+    cpu.iff1 = true;
+    cpu.iff2 = true;
+  }
+
+  private execBiosStoreC(cpu: Z80Cpu): void {
+    this.ram[0xf92a] = cpu.hl & 0xff;
+    this.ram[0xf92b] = (cpu.hl >> 8) & 0xff;
+    this.ram[0xf92c] = cpu.a & 0xff;
+    cpu.iff1 = true;
+    cpu.iff2 = true;
+  }
+
+  private execBiosReadC(cpu: Z80Cpu): void {
+    const cloc = (this.ram[0xf92a] | (this.ram[0xf92b] << 8)) & 0xffff;
+    const cmask = this.ram[0xf92c] & 0xff;
+    const mode = this.display.screenMode;
+    let color = 0;
+    if (mode === 5 || mode === 7) {
+      const addr = this.getActiveVramBankBit(cloc) | cloc;
+      this.display.setVdpReadAddr(addr, true);
+      const v = this.display.readVdpData();
+      color = (cmask & 0xf0) !== 0 ? (v >> 4) & 0x0f : v & 0x0f;
+    } else if (mode === 6) {
+      const addr = this.getActiveVramBankBit(cloc) | cloc;
+      this.display.setVdpReadAddr(addr, true);
+      const v = this.display.readVdpData();
+      if ((cmask & 0xc0) !== 0) color = (v >> 6) & 0x03;
+      else if ((cmask & 0x30) !== 0) color = (v >> 4) & 0x03;
+      else if ((cmask & 0x0c) !== 0) color = (v >> 2) & 0x03;
+      else color = v & 0x03;
+    } else if (mode >= 8) {
+      const addr = this.getActiveVramBankBit(cloc) | cloc;
+      this.display.setVdpReadAddr(addr, true);
+      color = this.display.readVdpData() & 0xff;
+    } else if (mode === 3) {
+      const v = this.display.vpeek(cloc);
+      color = (cmask & 0xf0) !== 0 ? (v >> 4) & 0x0f : v & 0x0f;
+    } else {
+      const pat = this.display.vpeek(cloc);
+      const grpCgp = this.ram[0xf3cb] | (this.ram[0xf3cc] << 8);
+      const grpCol = this.ram[0xf3c9] | (this.ram[0xf3ca] << 8);
+      const colAddr = (grpCol + ((cloc - grpCgp) & 0x1fff)) & 0x3fff;
+      const col = this.display.vpeek(colAddr);
+      color = (pat & cmask) !== 0 ? (col >> 4) & 0x0f : col & 0x0f;
+    }
+    const res = color & 0xff;
+    cpu.a = res;
+    cpu.f =
+      (cpu.f & ~(FLAG_Z | FLAG_S | FLAG_C | 0x02)) |
+      (res === 0 ? FLAG_Z : 0) |
+      ((res & 0x80) !== 0 ? FLAG_S : 0);
+    cpu.iff1 = true;
+    cpu.iff2 = true;
+  }
+
+  private execBiosSetC(cpu: Z80Cpu): void {
+    if (this.display.screenMode >= 5) {
+      this.display.setPage(undefined, this.ram[0xfaf6] & 0x03, true);
+    }
+    const cloc = (this.ram[0xf92a] | (this.ram[0xf92b] << 8)) & 0xffff;
+    const cmask = this.ram[0xf92c] & 0xff;
+    const { x, y } = this.decodeGraphicCursorPos(cloc, cmask);
+    const color = this.ram[0xf3f2] & 0xff; // ATRBYT
+    const op = this.display.screenMode >= 5 ? this.logOpFromCode(this.ram[0xfb02] & 0x0f, 'PSET') : 'PSET';
+    this.display.pset(x, y, color, op);
+    this.visualChangedThisStep = true;
+    cpu.iff1 = true;
+    cpu.iff2 = true;
+  }
+
+  private execBiosNSetCx(cpu: Z80Cpu): void {
+    const count = cpu.hl & 0xffff;
+    if (count > 0) {
+      if (this.display.screenMode >= 5) {
+        this.display.setPage(undefined, this.ram[0xfaf6] & 0x03, true);
+      }
+      const cloc = (this.ram[0xf92a] | (this.ram[0xf92b] << 8)) & 0xffff;
+      const cmask = this.ram[0xf92c] & 0xff;
+      const start = this.decodeGraphicCursorPos(cloc, cmask);
+      const color = this.ram[0xf3f2] & 0xff;
+      const op = this.display.screenMode >= 5 ? this.logOpFromCode(this.ram[0xfb02] & 0x0f, 'PSET') : 'PSET';
+      const maxW = this.display.gfxWidth;
+      const step = this.display.screenMode === 3 ? 4 : 1;
+      const n = Math.min(count, maxW);
+      let endX = start.x;
+      for (let i = 0; i < n; i++) {
+        const px = start.x + i * step;
+        if (px >= maxW) break;
+        this.display.pset(px, start.y, color, op);
+        endX = px;
+      }
+      const nextPos = this.computeGraphicCursorPos(Math.min(maxW - 1, endX + step), start.y);
+      this.ram[0xf92a] = nextPos.cloc & 0xff;
+      this.ram[0xf92b] = (nextPos.cloc >> 8) & 0xff;
+      this.ram[0xf92c] = nextPos.cmask & 0xff;
+      this.visualChangedThisStep = true;
+    }
+    cpu.iff1 = true;
+    cpu.iff2 = true;
+  }
+
+  private execBiosGtAspc(cpu: Z80Cpu): void {
+    const asp1 = this.ram[0xf40b] | (this.ram[0xf40c] << 8);
+    const asp2 = this.ram[0xf40d] | (this.ram[0xf40e] << 8);
+    const defaultX = this.display.screenMode === 6 || this.display.screenMode === 7 ? 512 : 256;
+    cpu.de = (asp1 || defaultX) & 0xffff;
+    cpu.hl = (asp2 || 256) & 0xffff;
+    cpu.iff1 = true;
+    cpu.iff2 = true;
+  }
+
+  private execBiosPntIni(cpu: Z80Cpu): void {
+    this.ram[0xf3f1] = cpu.a & 0xff; // BDRATR
+    cpu.f &= ~FLAG_C;
+    cpu.iff1 = true;
+    cpu.iff2 = true;
+  }
+
+  private execBiosScan(cpu: Z80Cpu, dir: 1 | -1): void {
+    const cloc = (this.ram[0xf92a] | (this.ram[0xf92b] << 8)) & 0xffff;
+    const cmask = this.ram[0xf92c] & 0xff;
+    const start = this.decodeGraphicCursorPos(cloc, cmask);
+    const bdr = this.ram[0xf3f1] & 0xff; // BDRATR
+    const scanBorder = (cpu.a & 0xff) !== 0; // A=0: scan non-border pixels; A!=0: scan border pixels
+    const maxW = this.display.gfxWidth;
+    const page = this.display.screenMode >= 5 ? (this.ram[0xfaf6] & 0x03) : 0;
+    const step = this.display.screenMode === 3 ? 4 : 1;
+    let x = start.x;
+    let count = 0;
+    let foundStop = false;
+    while (x >= 0 && x < maxW) {
+      const px = this.display.point(x, start.y, page);
+      const isBorder = px === bdr;
+      if (scanBorder ? !isBorder : isBorder) {
+        foundStop = true;
+        break;
+      }
+      count++;
+      x += dir * step;
+    }
+    const finalX = Math.max(0, Math.min(maxW - 1, foundStop ? x : x - dir * step));
+    const nextPos = this.computeGraphicCursorPos(finalX, start.y);
+    this.ram[0xf92a] = nextPos.cloc & 0xff;
+    this.ram[0xf92b] = (nextPos.cloc >> 8) & 0xff;
+    this.ram[0xf92c] = nextPos.cmask & 0xff;
+    cpu.hl = count & 0xffff;
+    cpu.f =
+      (cpu.f & ~(FLAG_C | FLAG_Z)) |
+      (foundStop ? FLAG_C : 0) |
+      (count === 0 ? FLAG_Z : 0);
+    cpu.iff1 = true;
+    cpu.iff2 = true;
+  }
+
   private dispatchInterSlotCall(
     targetAddr: number,
     slot: number,
     cpu: Z80Cpu,
-    caller: 'CALSLT' | 'CALLF'
+    caller: 'CALSLT' | 'CALLF' | 'EXTROM'
   ): boolean | 'wait' {
     const target = targetAddr & 0xffff;
     const primary = slot & 0x03;
@@ -11773,55 +12292,77 @@ export class BasicInterpreter {
       let handled: boolean | 'wait' = false;
       const isSubRom = primary === 1 || (slot !== 0 && slot === this.ram[0xfaf8]);
       try {
-        if (isSubRom && target === 0x0089) {
+        if (isSubRom && target === 0x0085) {
+          // MSX2 Sub-ROM DOGRPH: draw line from (BC, DE) to (GXPOS, GYPOS) using ATRBYT & LOGOPR
+          this.execSubRomGraphLineOrBox(cpu, undefined);
+          cpu.extraBiosSteps += 80;
+          handled = true;
+        } else if (isSubRom && target === 0x0089) {
           // MSX2 Sub-ROM GRPPRT: print character in A at (GRPACX, GRPACY) using ATRBYT & LOGOPR
           this.execBiosGrpPrt(cpu);
           cpu.iff1 = true;
           cpu.iff2 = true;
+          cpu.extraBiosSteps += 80;
           handled = true;
         } else if (isSubRom && target === 0x008d) {
           // MSX2 Sub-ROM SCALXY: clip graphic coordinates (BC = X, DE = Y) to current screen bounds
-          const maxX = Math.max(0, this.display.gfxWidth - 1);
-          const maxY = Math.max(0, (this.display.screenMode >= 5 ? 256 : this.display.gfxHeight) - 1);
-          let sx = cpu.bc >= 0x8000 ? cpu.bc - 0x10000 : cpu.bc;
-          let sy = cpu.de >= 0x8000 ? cpu.de - 0x10000 : cpu.de;
-          let clipped = false;
-          if (sx < 0) { sx = 0; clipped = true; }
-          else if (sx > maxX) { sx = maxX; clipped = true; }
-          if (sy < 0) { sy = 0; clipped = true; }
-          else if (sy > maxY) { sy = maxY; clipped = true; }
-          cpu.bc = sx & 0xffff;
-          cpu.de = sy & 0xffff;
-          if (clipped) cpu.f |= FLAG_C;
-          else cpu.f &= ~FLAG_C;
-          cpu.iff1 = true;
-          cpu.iff2 = true;
+          this.execBiosScalXy(cpu);
+          cpu.extraBiosSteps += 25;
+          handled = true;
+        } else if (isSubRom && target === 0x0091) {
+          // MSX2 Sub-ROM MAPXYC: convert graphic coordinates (BC = X, DE = Y) to CLOC (&HF92A) & CMASK (&HF92C)
+          this.execBiosMapXyc(cpu);
+          cpu.extraBiosSteps += 45;
+          handled = true;
+        } else if (isSubRom && target === 0x0095) {
+          // MSX2 Sub-ROM READC: read pixel attribute at CLOC/CMASK into A
+          this.execBiosReadC(cpu);
+          cpu.extraBiosSteps += 35;
+          handled = true;
+        } else if (isSubRom && target === 0x0099) {
+          // MSX2 Sub-ROM SETC: write ATRBYT (&HF3F2) to pixel at CLOC/CMASK
+          this.execBiosSetC(cpu);
+          cpu.extraBiosSteps += 40;
           handled = true;
         } else if (isSubRom && target === 0x009d) {
-          // MSX2 Sub-ROM SETATR: set attribute byte ATRBYT (&HF3F2) from A
-          this.ram[0xf3f2] = cpu.a & 0xff;
-          cpu.f &= ~FLAG_C;
-          cpu.iff1 = true;
-          cpu.iff2 = true;
+          // MSX2 Sub-ROM NSETCX: write ATRBYT to HL horizontal pixels starting at CLOC/CMASK
+          const nCount = cpu.hl & 0xffff;
+          this.execBiosNSetCx(cpu);
+          cpu.extraBiosSteps += 40 + Math.min(400, nCount * 4);
           handled = true;
-        } else if (isSubRom && target === 0x00b5) {
-          // MSX2 Sub-ROM CLS (clear active graphics/text screen using ACPAGE)
-          this.vramDiagSubRomMask |= 0x02;
-          if (this.display.screenMode >= 5) {
-            this.display.setPage(undefined, this.ram[0xfaf6] & 0x03, true);
-          }
-          this.display.cls();
-          cpu.iff1 = true;
-          cpu.iff2 = true;
+        } else if (isSubRom && target === 0x00a1) {
+          // MSX2 Sub-ROM GTASPC: get aspect ratio (DE = X ratio, HL = Y ratio)
+          this.execBiosGtAspc(cpu);
+          cpu.extraBiosSteps += 12;
           handled = true;
-        } else if (isSubRom && (target === 0x00c9 || target === 0x0111)) {
-          // MSX2 Sub-ROM CHGCLR (&H0111 standard, &H00C9 legacy alias)
-          handled = this.handleBiosCall(0x0062, cpu);
+        } else if (isSubRom && target === 0x00a5) {
+          // MSX2 Sub-ROM PNTINI: initialize paint border attribute BDRATR (&HF3F1) from A
+          this.execBiosPntIni(cpu);
+          cpu.extraBiosSteps += 16;
+          handled = true;
+        } else if (isSubRom && target === 0x00a9) {
+          // MSX2 Sub-ROM SCANR: scan pixels right until BDRATR match/mismatch
+          this.execBiosScan(cpu, 1);
+          cpu.extraBiosSteps += 60;
+          handled = true;
+        } else if (isSubRom && target === 0x00ad) {
+          // MSX2 Sub-ROM SCANL: scan pixels left until BDRATR match/mismatch
+          this.execBiosScan(cpu, -1);
+          cpu.extraBiosSteps += 60;
+          handled = true;
+        } else if (isSubRom && target === 0x00c9) {
+          // MSX2 Sub-ROM NVBXLN: draw box outline between (BC, DE) and (GXPOS, GYPOS)
+          this.execSubRomGraphLineOrBox(cpu, 'B');
+          cpu.extraBiosSteps += 100;
+          handled = true;
         } else if (isSubRom && target === 0x00cd) {
-          // MSX2 Sub-ROM CHGMDP (A = screen mode + initialize palette)
-          this.vramDiagSubRomMask |= 0x20;
-          this.display.resetPalette();
-          handled = this.handleBiosCall(0x005f, cpu);
+          // MSX2 Sub-ROM NVBXFL: draw filled box between (BC, DE) and (GXPOS, GYPOS)
+          this.execSubRomGraphLineOrBox(cpu, 'BF');
+          cpu.extraBiosSteps += 100;
+          handled = true;
+        } else if (isSubRom && target === 0x0111) {
+          // MSX2 Sub-ROM CHGCLR (&H0111)
+          handled = this.handleBiosCall(0x0062, cpu);
         } else if (isSubRom && target === 0x00d1) {
           // MSX2 Sub-ROM CHGMOD (A = screen mode)
           this.vramDiagSubRomMask |= 0x20;
@@ -11906,11 +12447,11 @@ export class BasicInterpreter {
         } else if (isSubRom && target === 0x0119) {
           // MSX2 Sub-ROM DSPFNK
           handled = this.handleBiosCall(0x00cf, cpu);
-        } else if (isSubRom && target === 0x011d) {
-          // MSX2 Sub-ROM WRTVDP
+        } else if (isSubRom && (target === 0x011d || target === 0x012d)) {
+          // MSX2 Sub-ROM WRTVDP (&H012D standard, &H011D legacy alias)
           handled = this.handleBiosCall(0x0047, cpu);
-        } else if (isSubRom && target === 0x0121) {
-          // MSX2 Sub-ROM VDPSTA: read VDP status register specified by A
+        } else if (isSubRom && (target === 0x0121 || target === 0x0131)) {
+          // MSX2 Sub-ROM VDPSTA (&H0131 standard, &H0121 legacy alias): read VDP status register specified by A
           this.syncZ80RasterScanline();
           const prevR15 = this.display.getVdp(15) & 0x0f;
           this.display.setVdp(15, cpu.a & 0x0f);
@@ -11956,6 +12497,7 @@ export class BasicInterpreter {
           cpu.c = pal.g7 & 0x07;
           cpu.iff1 = true;
           cpu.iff2 = true;
+          cpu.extraBiosSteps += 20;
           handled = true;
         } else if (isSubRom && target === 0x014d) {
           // MSX2 Sub-ROM SETPLT (D = color code, A = R*16+B, E = G)
@@ -11963,6 +12505,7 @@ export class BasicInterpreter {
           this.paletteChangedThisStep = true;
           cpu.iff1 = true;
           cpu.iff2 = true;
+          cpu.extraBiosSteps += 20;
           handled = true;
         } else if (isSubRom && target === 0x017d) {
           // MSX2 Sub-ROM BEEP
@@ -12039,6 +12582,20 @@ export class BasicInterpreter {
           cpu.iff2 = true;
           cpu.extraBiosSteps += 64;
           handled = true;
+        } else if (isSubRom && target === 0x01ad) {
+          // MSX2 Sub-ROM NEWPAD (&H01AD): read lightpen (8..11), mouse (12..19), or touchpad (0..7)
+          const padId = cpu.a & 0xff;
+          const val = this.readPad(padId) & 0xff;
+          cpu.a = val;
+          cpu.f =
+            (cpu.f & ~(FLAG_Z | FLAG_S | FLAG_C)) |
+            (val === 0 ? FLAG_Z : 0) |
+            ((val & 0x80) !== 0 ? FLAG_S : 0);
+          cpu.iff1 = true;
+          cpu.iff2 = true;
+          // Mouse strobe (12/16) performs 4 PSG pin-8 timing waits (~100us + 3x30us) on real MSX2
+          cpu.extraBiosSteps += padId === 12 || padId === 16 ? 80 : 30;
+          handled = true;
         } else if (isSubRom && target === 0x01b5) {
           // MSX2 Sub-ROM CHGMDP (A = screen mode + initialize palette)
           this.vramDiagSubRomMask |= 0x20;
@@ -12085,6 +12642,10 @@ export class BasicInterpreter {
       }
       if (handled === 'wait') {
         return 'wait';
+      }
+      if (handled === true) {
+        // Authentic MSX2 CALSLT/EXTROM primary+secondary slot-switch and restore overhead (~240-280 T-states)
+        cpu.extraBiosSteps += caller === 'EXTROM' ? 28 : 24;
       }
       if (!handled) {
         const name = MSX_BIOS_NAMES[target];
@@ -12499,15 +13060,15 @@ export class BasicInterpreter {
         cpu.iff2 = true;
         return true;
       }
-      case 0x0056: // FILVRM: HL = 16-bit VRAM start (or ACPAGE+HL in SCREEN >= 5), BC = len, A = value
-      case 0x016b: { // BIGFIL: HL = VRAM start (with ACPAGE A16 bank bit), BC = len, A = value
+      case 0x0056: // FILVRM: HL = 16-bit VRAM start (A16=0, authentic MSX1/MSX2 Main ROM), BC = len, A = value
+      case 0x016b: { // BIGFIL: HL = VRAM start (with ACPAGE bank bit), BC = len, A = value
         this.flushVramWriteSummary();
         this.vramDiagBiosMask |= 0x02;
         const isBigFil = a16 === 0x016b;
-        const fillAddr =
-          isBigFil || this.display.screenMode >= 5
-            ? this.getActiveVramBankBit() | (cpu.hl & 0xffff)
-            : cpu.hl & 0xffff;
+        const hl16 = cpu.hl & 0xffff;
+        const fillAddr = isBigFil
+          ? this.getActiveVramBankBit(hl16) | hl16
+          : hl16;
         const fillLen = (cpu.bc & 0xffff) || 0x10000;
         this.display.fillVram(fillAddr, fillLen, cpu.a, false);
         cpu.bc = 0;
@@ -12525,10 +13086,11 @@ export class BasicInterpreter {
         );
         return true;
       }
-      case 0x016e: { // NSETRD: HL = A0..A15, ACPAGE(&HFAF6) A16 bank bit
+      case 0x016e: { // NSETRD: HL = A0..A15, ACPAGE(&HFAF6) bank bit
         this.flushVramWriteSummary();
         this.vramDiagBiosMask |= 0x04;
-        const addr = this.getActiveVramBankBit() | (cpu.hl & 0xffff);
+        const hl16 = cpu.hl & 0xffff;
+        const addr = this.getActiveVramBankBit(hl16) | hl16;
         this.display.setVdpReadAddr(addr, true);
         if (addr >= 0x10000) {
           this.debugLog.info('VRAM', `NSETRD VRAM ${hexVram(addr)} (ACPAGE=${this.ram[0xfaf6]})`, {
@@ -12541,14 +13103,15 @@ export class BasicInterpreter {
         cpu.iff2 = true;
         return true;
       }
-      case 0x0171: { // NSTWRT: HL = A0..A15, ACPAGE(&HFAF6) A16 bank bit
+      case 0x0171: { // NSTWRT: HL = A0..A15, ACPAGE(&HFAF6) bank bit
         this.flushVramWriteSummary();
         this.vramDiagBiosMask |= 0x08;
         this.vramDiagNstwrtApMask |= 1 << (this.ram[0xfaf6] & 0x07);
         this.vramDiagNstwrtAMask |= 1 << (cpu.a & 0x03);
         const nstPairBit = ((this.ram[0xfaf6] & 0x03) << 1) | ((cpu.hl >> 15) & 0x01);
         this.vramDiagNstwrtPairs |= 1 << nstPairBit;
-        const addr = this.getActiveVramBankBit() | (cpu.hl & 0xffff);
+        const hl16 = cpu.hl & 0xffff;
+        const addr = this.getActiveVramBankBit(hl16) | hl16;
         this.display.setVdpWriteAddr(addr, true);
         if (addr >= 0x10000) {
           this.debugLog.info('VRAM', `NSTWRT VRAM ${hexVram(addr)} (ACPAGE=${this.ram[0xfaf6]})`, {
@@ -12561,9 +13124,10 @@ export class BasicInterpreter {
         cpu.iff2 = true;
         return true;
       }
-      case 0x0174: { // NRDVRM: HL = A0..A15, ACPAGE(&HFAF6) A16 bank bit -> A = data (updates R#14 & vdpAddr)
+      case 0x0174: { // NRDVRM: HL = A0..A15, ACPAGE(&HFAF6) bank bit -> A = data (updates R#14 & vdpAddr)
         this.vramDiagBiosMask |= 0x10;
-        const addr = this.getActiveVramBankBit() | (cpu.hl & 0xffff);
+        const hl16 = cpu.hl & 0xffff;
+        const addr = this.getActiveVramBankBit(hl16) | hl16;
         this.display.setVdpReadAddr(addr, true);
         cpu.a = this.display.readVdpData();
         cpu.iff1 = true;
@@ -12571,9 +13135,10 @@ export class BasicInterpreter {
         cpu.extraBiosSteps += 12;
         return true;
       }
-      case 0x0177: { // NWRVRM: HL = A0..A15, ACPAGE(&HFAF6) A16 bank bit, A = data (updates R#14 & vdpAddr)
+      case 0x0177: { // NWRVRM: HL = A0..A15, ACPAGE(&HFAF6) bank bit, A = data (updates R#14 & vdpAddr)
         this.vramDiagBiosMask |= 0x20;
-        const addr = this.getActiveVramBankBit() | (cpu.hl & 0xffff);
+        const hl16 = cpu.hl & 0xffff;
+        const addr = this.getActiveVramBankBit(hl16) | hl16;
         if (this.biosWrtvrmCount === 0) {
           this.biosWrtvrmStart = addr;
         }
@@ -12585,14 +13150,11 @@ export class BasicInterpreter {
         cpu.extraBiosSteps += 12;
         return true;
       }
-      case 0x0059: { // LDIRMV: HL = VRAM src (with ACPAGE A16 in SCREEN >= 5), DE = RAM dst, BC = len
+      case 0x0059: { // LDIRMV: HL = 16-bit VRAM src (A16=0, authentic MSX1/MSX2 Main ROM), DE = RAM dst, BC = len
         this.flushVramWriteSummary();
         this.vramDiagBiosMask |= 0x40;
         const len = (cpu.bc & 0xffff) || 0x10000;
-        const srcVram =
-          this.display.screenMode >= 5
-            ? this.getActiveVramBankBit() | (cpu.hl & 0xffff)
-            : cpu.hl & 0xffff;
+        const srcVram = cpu.hl & 0xffff;
         const dstRam = cpu.de & 0xffff;
         const p2IsRam = ((this.primarySlotReg >> 4) & 0x03) === 3;
         const defaultHighRam = p2IsRam && this.mapperRegs[2] === 1 && this.mapperRegs[3] === 0;
@@ -12622,15 +13184,12 @@ export class BasicInterpreter {
         );
         return true;
       }
-      case 0x005c: { // LDIRVM: HL = RAM src, DE = VRAM dst (with ACPAGE A16 in SCREEN >= 5), BC = len
+      case 0x005c: { // LDIRVM: HL = RAM src, DE = 16-bit VRAM dst (A16=0, authentic MSX1/MSX2 Main ROM), BC = len
         this.flushVramWriteSummary();
         this.vramDiagBiosMask |= 0x80;
         const len = (cpu.bc & 0xffff) || 0x10000;
         const srcRam = cpu.hl & 0xffff;
-        const dstVram =
-          this.display.screenMode >= 5
-            ? this.getActiveVramBankBit() | (cpu.de & 0xffff)
-            : cpu.de & 0xffff;
+        const dstVram = cpu.de & 0xffff;
         const p2IsRam = ((this.primarySlotReg >> 4) & 0x03) === 3;
         const defaultHighRam = p2IsRam && this.mapperRegs[2] === 1 && this.mapperRegs[3] === 0;
         if (!defaultHighRam || srcRam < 0x8000 || ((srcRam + len) & 0xffff) < srcRam) {
@@ -12768,6 +13327,9 @@ export class BasicInterpreter {
           ? Math.max(0, this.z80.stepCount - this.z80RasterSliceStartStep)
           : undefined;
         this.audio.setPsgRegister(cpu.a, cpu.e, stepOff);
+        if ((cpu.a & 0x0f) === 15) {
+          this.onPsgReg15Write(cpu.e);
+        }
         return true;
       }
       case 0x0096: // RDPSG: A = reg -> A = data
@@ -12878,9 +13440,17 @@ export class BasicInterpreter {
         cpu.extraBiosSteps += 40;
         return true;
       }
-      case 0x00db: // GTPAD: A = pad/mouse function id -> A = signed/unsigned 8-bit result
-        cpu.a = this.readPad(cpu.a) & 0xff;
+      case 0x00db: { // GTPAD: A = pad/mouse function id -> A = signed/unsigned 8-bit result
+        const padId = cpu.a & 0xff;
+        const val = this.readPad(padId) & 0xff;
+        cpu.a = val;
+        cpu.f =
+          (cpu.f & ~(FLAG_Z | FLAG_S | FLAG_C)) |
+          (val === 0 ? FLAG_Z : 0) |
+          ((val & 0x80) !== 0 ? FLAG_S : 0);
+        cpu.extraBiosSteps += padId === 12 || padId === 16 ? 80 : 30;
         return true;
+      }
       case 0x00de: // GTPDL
         cpu.a = 128;
         return true;
@@ -12895,6 +13465,54 @@ export class BasicInterpreter {
       }
       case 0x00f9: // PUTQ: A = queue no, E = byte
         this.writeQueueByte(cpu.a, cpu.e);
+        return true;
+      case 0x010e: // SCALXY: clip graphic coordinates (BC = X, DE = Y)
+        this.execBiosScalXy(cpu);
+        cpu.extraBiosSteps += 25;
+        return true;
+      case 0x0111: // MAPXYC: convert (BC, DE) to CLOC (&HF92A) & CMASK (&HF92C)
+        this.execBiosMapXyc(cpu);
+        cpu.extraBiosSteps += 45;
+        return true;
+      case 0x0114: // FETCHC: read CLOC into HL and CMASK into A
+        this.execBiosFetchC(cpu);
+        return true;
+      case 0x0117: // STOREC: store HL into CLOC and A into CMASK
+        this.execBiosStoreC(cpu);
+        return true;
+      case 0x011a: // SETATR: set ATRBYT (&HF3F2) from A
+        this.ram[0xf3f2] = cpu.a & 0xff;
+        cpu.f &= ~FLAG_C;
+        cpu.iff1 = true;
+        cpu.iff2 = true;
+        return true;
+      case 0x011d: // READC: read pixel attribute at CLOC/CMASK into A
+        this.execBiosReadC(cpu);
+        cpu.extraBiosSteps += 35;
+        return true;
+      case 0x0120: // SETC: write ATRBYT to pixel at CLOC/CMASK
+        this.execBiosSetC(cpu);
+        cpu.extraBiosSteps += 40;
+        return true;
+      case 0x0123: { // NSETCX: write ATRBYT to HL horizontal pixels at CLOC/CMASK
+        const nCount = cpu.hl & 0xffff;
+        this.execBiosNSetCx(cpu);
+        cpu.extraBiosSteps += 40 + Math.min(400, nCount * 4);
+        return true;
+      }
+      case 0x0126: // GTASPC: get aspect ratio (DE = X ratio, HL = Y ratio)
+        this.execBiosGtAspc(cpu);
+        return true;
+      case 0x0129: // PNTINI: initialize paint border attribute BDRATR (&HF3F1) from A
+        this.execBiosPntIni(cpu);
+        return true;
+      case 0x012c: // SCANR: scan pixels right until BDRATR match/mismatch
+        this.execBiosScan(cpu, 1);
+        cpu.extraBiosSteps += 60;
+        return true;
+      case 0x012f: // SCANL: scan pixels left until BDRATR match/mismatch
+        this.execBiosScan(cpu, -1);
+        cpu.extraBiosSteps += 60;
         return true;
       case 0x013e: // RDVDP: read VDP status register
         this.syncZ80RasterScanline();
@@ -12943,7 +13561,7 @@ export class BasicInterpreter {
       case 0x0159: // CALBAS: call BASIC ROM routine at IX
         return this.dispatchInterSlotCall(cpu.ix & 0xffff, 0x00, cpu, 'CALSLT');
       case 0x015c: { // SUBROM: call Sub-ROM routine at IX, then POP IX (caller pushes IX before CALL &H015C)
-        const res = this.dispatchInterSlotCall(cpu.ix & 0xffff, this.ram[0xfaf8] || 0x01, cpu, 'CALSLT');
+        const res = this.dispatchInterSlotCall(cpu.ix & 0xffff, this.ram[0xfaf8] || 0x01, cpu, 'EXTROM');
         if (res === 'wait') return 'wait';
         const retAddr = cpu.pop16();
         cpu.ix = cpu.pop16();
@@ -12951,7 +13569,7 @@ export class BasicInterpreter {
         return true;
       }
       case 0x015f: // EXTROM: call Sub-ROM routine at IX (preserves stack)
-        return this.dispatchInterSlotCall(cpu.ix & 0xffff, this.ram[0xfaf8] || 0x01, cpu, 'CALSLT');
+        return this.dispatchInterSlotCall(cpu.ix & 0xffff, this.ram[0xfaf8] || 0x01, cpu, 'EXTROM');
       case 0x0165: // CHKNEW: Carry=1 if current screen mode is MSX2 bitmap mode (SCREEN 5..12), else Carry=0
         if (this.display.screenMode >= 5) {
           cpu.f |= FLAG_C;
@@ -14314,6 +14932,7 @@ export class BasicInterpreter {
     this.lastFixedCode = effectiveSource;
 
     const parsed = this.parseProgram(effectiveSource);
+    this.display.setInternationalCharset(this.detectInternationalCharset(source));
     this.program = parsed.lines;
     this.dataPool = parsed.dataPool;
     this.lineIndexMap.clear();

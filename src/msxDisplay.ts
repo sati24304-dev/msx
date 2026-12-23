@@ -318,6 +318,32 @@ const BUILTIN_FONT_ROWS: Record<number, number[]> = {
   0xfe: [0xff, 0x81, 0xbd, 0xbd, 0xbd, 0xbd, 0x81, 0xff], // ■ wall/brick block
 };
 
+// International MSX1 graphic character overrides (0x01..0x10, 0x1D..0x1F, and 0xC3 graphic tile)
+// Used when running Western/International MSX BASIC programs that rely on MSX1 International
+// graphic tiles (e.g. CHR$(1)+"H" = 0x08 solid block ◘ for POINT()-based platform collision).
+const BUILTIN_FONT_ROWS_INTL: Record<number, number[]> = {
+  0x01: [0x3c, 0x42, 0xa5, 0x81, 0xa5, 0x99, 0x42, 0x3c], // ☺
+  0x02: [0x3c, 0x7e, 0xdb, 0xff, 0xdb, 0xe7, 0x7e, 0x3c], // ☻
+  0x03: [0x00, 0x6c, 0xfe, 0xfe, 0xfe, 0x7c, 0x38, 0x10], // ♥
+  0x04: [0x10, 0x38, 0x7c, 0xfe, 0x7c, 0x38, 0x10, 0x00], // ♦
+  0x05: [0x10, 0x38, 0x10, 0x6c, 0xfe, 0x6c, 0x10, 0x38], // ♣
+  0x06: [0x10, 0x38, 0x7c, 0xfe, 0xfe, 0x54, 0x10, 0x38], // ♠
+  0x07: [0x00, 0x00, 0x38, 0x7c, 0x7c, 0x38, 0x00, 0x00], // •
+  0x08: [0xff, 0xff, 0xe7, 0xc3, 0xc3, 0xe7, 0xff, 0xff], // ◘ solid block with center cutout
+  0x09: [0x00, 0x3c, 0x42, 0x42, 0x42, 0x42, 0x3c, 0x00], // ○
+  0x0a: [0xff, 0xc3, 0x99, 0xbd, 0xbd, 0x99, 0xc3, 0xff], // ◙
+  0x0b: [0x0e, 0x06, 0x0a, 0x3c, 0x42, 0x42, 0x3c, 0x00], // ♂
+  0x0c: [0x3c, 0x42, 0x42, 0x3c, 0x18, 0x7e, 0x18, 0x00], // ♀
+  0x0d: [0x0c, 0x0e, 0x0b, 0x08, 0x38, 0x78, 0x30, 0x00], // ♪
+  0x0e: [0x3f, 0x21, 0x3f, 0x21, 0x63, 0xe7, 0x66, 0x00], // ♫
+  0x0f: [0x10, 0x54, 0x38, 0xee, 0x38, 0x54, 0x10, 0x00], // ☼
+  0x10: [0x00, 0x00, 0x18, 0x3c, 0x3c, 0x18, 0x00, 0x00], // ·
+  0x1d: [0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80], // ╱
+  0x1e: [0x80, 0x40, 0x20, 0x10, 0x08, 0x04, 0x02, 0x01], // ╲
+  0x1f: [0x81, 0x42, 0x24, 0x18, 0x18, 0x24, 0x42, 0x81], // ╳
+  0xc3: [0xff, 0xff, 0x81, 0xff, 0xff, 0x81, 0xff, 0xff], // brick/step block tile
+};
+
 /**
  * Copies the built-in 256-character 8x8 MSX ROM font (2048 bytes) into a memory buffer
  * at baseOffset (typically &H1BBF, pointed to by MSX Main ROM CGTABL at &H0004..&H0005).
@@ -673,6 +699,9 @@ export class MsxDisplay {
   private hasActiveSprites = false;
   // TMS9918A VDP Status Register S#0 bit 5 (C = sprite collision), latched on VSync or raster collision line and cleared on read
   private spriteCollisionLatched = false;
+  // V9938 Sprite Collision coordinate registers (S#3/S#4 = X + 12, S#5/S#6 = Y + 8)
+  private spriteCollisionX = 0;
+  private spriteCollisionY = 0;
   // Mid-frame raster scanline tracking (0..261: 0..191 visible, 192..261 VBlank) for Z80 raster-split demos
   private rasterFrameActive = false;
   private rasterScanline = 0;
@@ -707,6 +736,7 @@ export class MsxDisplay {
   private escState: 0 | 1 | 2 | 3 | 4 | 5 = 0;
   private escYRow = 0;
   private grphPending = false;
+  private internationalCharset = false;
   private lastPrintWrapped = false;
   private cursorBlinkPhase = 0;
   private outputHistory: string[] = [];
@@ -888,6 +918,18 @@ export class MsxDisplay {
     this.spriteCollisionLatched = false;
   }
 
+  public setInternationalCharset(enabled: boolean): void {
+    this.internationalCharset = enabled;
+  }
+
+  private getBuiltinFontRows(code: number): number[] | undefined {
+    const c = code & 0xff;
+    if (this.internationalCharset && BUILTIN_FONT_ROWS_INTL[c]) {
+      return BUILTIN_FONT_ROWS_INTL[c];
+    }
+    return BUILTIN_FONT_ROWS[c];
+  }
+
   private initVram(): void {
     // On MSX2 (V9938, 128KB VRAM), switching to SCREEN 0..4 only clears the 16KB MSX1 VRAM region
     // (0x0000..0x3FFF), preserving offscreen data stored in 0x4000..0x1FFFF (e.g. &HC400..&HCFFF).
@@ -923,7 +965,7 @@ export class MsxDisplay {
       this.vram.fill(0x20, 0x0000, 0x0780);
       for (const key of Object.keys(BUILTIN_FONT_ROWS)) {
         const code = Number(key);
-        const rows = BUILTIN_FONT_ROWS[code];
+        const rows = this.getBuiltinFontRows(code);
         if (!rows) continue;
         // SCREEN 0 displays 6-pixel wide cells (bits 7..2); left-align 7-bit glyphs into bits 7..2
         // Keep box-drawing characters (0x11..0x1B) unshifted so ┌/├/└ stems stay aligned with │.
@@ -960,7 +1002,7 @@ export class MsxDisplay {
     // Load built-in 8x8 font into all 3 pattern banks (0x0000, 0x0800, 0x1000)
     for (const key of Object.keys(BUILTIN_FONT_ROWS)) {
       const code = Number(key);
-      const rows = BUILTIN_FONT_ROWS[code];
+      const rows = this.getBuiltinFontRows(code);
       if (!rows) continue;
       for (let r = 0; r < 8; r++) {
         const b = rows[r];
@@ -1300,7 +1342,7 @@ export class MsxDisplay {
         }
 
         const code = cell.vramCode ?? toMsxCharCode(cell.ch);
-        const fallbackRows = !hasVramFontTable ? BUILTIN_FONT_ROWS[code] : undefined;
+        const fallbackRows = !hasVramFontTable ? this.getBuiltinFontRows(code) : undefined;
         const glyphCols = this.screenMode === 0 ? 6 : 8;
         const drawW = Math.max(1, Math.round(cellW));
         const drawH = Math.max(1, Math.round(cellH));
@@ -1829,6 +1871,7 @@ export class MsxDisplay {
     this.escState = 0;
     this.escYRow = 0;
     this.grphPending = false;
+    this.internationalCharset = false;
     this.kanjiMode = null;
     this.fgColor = 15;
     this.bgColor = 4;
@@ -2230,6 +2273,18 @@ export class MsxDisplay {
         const hr = this.s2HrToggle ? 0x20 : 0x00;
         const xferFlags = this.vdpCmdTransfer ? 0x81 : 0x00; // TR (bit 7) | CE (bit 0)
         return xferFlags | vr | hr | (this.vdpCmdBorderDetect ? 0x10 : 0x00);
+      }
+      if (sReg === 3) {
+        return (this.spriteCollisionX + 12) & 0xff;
+      }
+      if (sReg === 4) {
+        return (((this.spriteCollisionX + 12) >> 8) & 0x01) | 0xfe;
+      }
+      if (sReg === 5) {
+        return (this.spriteCollisionY + 8) & 0xff;
+      }
+      if (sReg === 6) {
+        return (((this.spriteCollisionY + 8) >> 8) & 0x03) | 0xfc;
       }
       if (sReg === 7) {
         const clr = this.vdpRegs[44] & 0xff;
@@ -2800,7 +2855,14 @@ export class MsxDisplay {
           this.vramPage2LastZeroSource = `CLS(ap=${this.activePage},nz=${clearedNz})`;
         }
       }
-      this.vram.fill(0, pageBase, pageBase + clearLen);
+      const bg = this.bgColor & 0xff;
+      const fillByte =
+        this.screenMode === 5 || this.screenMode === 7
+          ? ((bg & 0x0f) << 4) | (bg & 0x0f)
+          : this.screenMode === 6
+            ? ((bg & 0x03) << 6) | ((bg & 0x03) << 4) | ((bg & 0x03) << 2) | (bg & 0x03)
+            : bg;
+      this.vram.fill(fillByte, pageBase, pageBase + clearLen);
     } else {
       // Fill active VRAM name table with space (0x20) without wiping custom tiles/fonts
       const ntBase = this.getActivePrintNameTableBase();
@@ -2946,6 +3008,16 @@ export class MsxDisplay {
           else if (field === 1) sp.x = v;
           else if (field === 2) sp.pattern = this.spriteSize >= 2 ? v >> 2 : v;
           this.hasActiveSprites = true;
+          if (this.rasterFrameActive) this.rasterCollisionDirty = true;
+        }
+      } else if (this.rasterFrameActive) {
+        const sctBase = this.getSpriteColorBase();
+        const sptBase = this.getSpritePatternBase();
+        if (
+          (a >= sctBase && a < sctBase + 0x200) ||
+          (a >= sptBase && a < sptBase + 0x800)
+        ) {
+          this.rasterCollisionDirty = true;
         }
       }
       return;
@@ -3301,6 +3373,18 @@ export class MsxDisplay {
         const xferFlags = this.vdpCmdTransfer ? 0x81 : 0x00; // TR (bit 7) | CE (bit 0)
         return xferFlags | vr | hr | (this.vdpCmdBorderDetect ? 0x10 : 0x00);
       }
+      case 3:
+        // S#3: Sprite collision X low byte (X + 12)
+        return (this.spriteCollisionX + 12) & 0xff;
+      case 4:
+        // S#4: Sprite collision X high bit
+        return (((this.spriteCollisionX + 12) >> 8) & 0x01) | 0xfe;
+      case 5:
+        // S#5: Sprite collision Y low byte (Y + 8)
+        return (this.spriteCollisionY + 8) & 0xff;
+      case 6:
+        // S#6: Sprite collision Y high bits
+        return (((this.spriteCollisionY + 8) >> 8) & 0x03) | 0xfc;
       case 7: {
         // S#7: Color register (result of POINT / LMCM command)
         const clr = this.vdpRegs[44] & 0xff;
@@ -5207,10 +5291,10 @@ export class MsxDisplay {
   private glyphCanvas: HTMLCanvasElement | null = null;
   private glyphCtx: CanvasRenderingContext2D | null = null;
 
-  private getGlyphBitmap(ch: string): number[] {
-    if (ch === ' ') return [0, 0, 0, 0, 0, 0, 0, 0];
-    if (isMsx8BitChar(ch)) {
-      const code = toMsxCharCode(ch);
+  private getGlyphBitmap(ch: string, forcedMsxCode: number | null = null): number[] {
+    if (forcedMsxCode === null && ch === ' ') return [0, 0, 0, 0, 0, 0, 0, 0];
+    if (forcedMsxCode !== null || isMsx8BitChar(ch)) {
+      const code = forcedMsxCode !== null ? forcedMsxCode & 0xff : toMsxCharCode(ch);
       if (code >= 0 && code < 256) {
         // Only SCREEN 0 and SCREEN 1 store a character font table in VRAM.
         // In SCREEN 2/3/4, VRAM 0x0000..0x17FF holds bitmap graphics (PGT), so GRP: text
@@ -5226,7 +5310,7 @@ export class MsxDisplay {
           }
           if (hasPixels) return rows;
         }
-        const builtin = BUILTIN_FONT_ROWS[code];
+        const builtin = this.getBuiltinFontRows(code);
         if (builtin) return builtin.slice();
       }
     }
@@ -5324,27 +5408,41 @@ export class MsxDisplay {
 
     for (const ch of normalized) {
       const code = ch.charCodeAt(0);
-      if (code === 13) {
-        gx = 0;
-        continue;
-      }
-      if (code === 10) {
-        gx = 0;
-        gy += charH;
-        if (gy >= pageH) gy = 0;
-        continue;
-      }
-      if (code === 11) {
-        gx = 0;
-        gy = 0;
-        continue;
-      }
-      if (code === 8) {
-        gx = Math.max(0, gx - charW);
+      // Handle MSX BIOS graphic character escape prefix (CHR$(1) + CHR$(&H40..&H5F) -> 0x00..0x1F)
+      let forcedMsxCode: number | null = null;
+      if (this.grphPending) {
+        this.grphPending = false;
+        if (code >= 0x40 && code <= 0x5f) {
+          forcedMsxCode = code - 0x40;
+        }
+      } else if (code === 1) {
+        this.grphPending = true;
         continue;
       }
 
-      const wide = useKanjiGrp && this.isWideChar(ch);
+      if (forcedMsxCode === null) {
+        if (code === 13) {
+          gx = 0;
+          continue;
+        }
+        if (code === 10) {
+          gx = 0;
+          gy += charH;
+          if (gy >= pageH) gy = 0;
+          continue;
+        }
+        if (code === 11) {
+          gx = 0;
+          gy = 0;
+          continue;
+        }
+        if (code === 8) {
+          gx = Math.max(0, gx - charW);
+          continue;
+        }
+      }
+
+      const wide = forcedMsxCode === null && useKanjiGrp && this.isWideChar(ch);
       const stepW = wide ? 16 : charW;
       if (gx + stepW > this.gfxWidth && gx > 0) {
         gx = 0;
@@ -5417,8 +5515,8 @@ export class MsxDisplay {
         continue;
       }
 
-      if (canOverlayOp && !(op.startsWith('T') && color === 0) && ch !== ' ') {
-        const resolved = this.resolveHqOverlayChar(ch);
+      if (canOverlayOp && !(op.startsWith('T') && color === 0) && (forcedMsxCode !== null || ch !== ' ')) {
+        const resolved = this.resolveHqOverlayChar(ch, forcedMsxCode);
         if (resolved) {
           let bgPixels: Int16Array | null = null;
           if (isTransparentOp) {
@@ -5443,7 +5541,7 @@ export class MsxDisplay {
         }
       }
 
-      const glyph = this.getGlyphBitmap(ch);
+      const glyph = this.getGlyphBitmap(ch, forcedMsxCode);
       for (let row = 0; row < 8; row++) {
         const patByte = glyph[row];
         if (patByte === 0 && skipZeroBits) continue;
@@ -5570,7 +5668,7 @@ export class MsxDisplay {
 
     const c = this.normalizeColorCode(color);
     const page = this.gfxPages[this.activePage];
-    const glyph = BUILTIN_FONT_ROWS[code];
+    const glyph = this.getBuiltinFontRows(code);
 
     this.invalidateGraphicTextOverlays(this.activePage, gx, gy, charW, charH);
 
@@ -6879,15 +6977,22 @@ export class MsxDisplay {
     return hit;
   }
 
+  public hasSpriteCollisionLatched(): boolean {
+    return this.spriteCollisionLatched;
+  }
+
   public clearSpriteCollisionLatch(): void {
     this.spriteCollisionLatched = false;
   }
 
   public checkSpriteCollision(): boolean {
-    if (!this.hasActiveSprites) return false;
+    if (!this.hasActiveSprites || (this.vdpRegs[8] & 0x02) !== 0) return false;
     const is16 = this.spriteSize >= 2;
     const mag = this.spriteSize === 1 || this.spriteSize === 3 ? 2 : 1;
     const size = (is16 ? 16 : 8) * mag;
+    const mode2 = this.screenMode >= 4;
+    const sctBase = mode2 ? this.getSpriteColorBase() : 0;
+    const tpOpaque = (this.vdpRegs[8] & 0x20) !== 0;
 
     const sentinelY = this.getSpriteEndSentinelY();
     let maxPlane = 32;
@@ -6900,36 +7005,58 @@ export class MsxDisplay {
 
     const visH = this.screenMode >= 5 ? this.gfxHeight : MSX_HEIGHT;
     const vScroll = this.screenMode >= 5 ? (this.vdpRegs[23] & 0xff) : 0;
-    const active: Array<{ sp: SpritePlane; x: number; y: number }> = [];
+    const active: Array<{ plane: number; sp: SpritePlane; x: number; y: number }> = [];
     for (let i = 0; i < maxPlane; i++) {
       const sp = this.spritePlanes[i];
-      const hasColor = this.screenMode >= 4 ? this.hasMode2SpriteColor(i) : sp.color !== 0;
+      const hasColor = mode2 ? (tpOpaque || this.hasMode2SpriteColor(i)) : sp.color !== 0;
       if (!hasColor) continue;
       const by = this.getEffectiveSpriteY((sp.y - vScroll) & 0xff) + 1;
       if (by >= visH || by <= -size) continue;
-      active.push({ sp, x: sp.ec ? sp.x - 32 : sp.x, y: by });
+      active.push({ plane: i, sp, x: !mode2 && sp.ec ? sp.x - 32 : sp.x, y: by });
     }
 
     for (let a = 0; a < active.length; a++) {
       const sa = active[a];
       for (let b = a + 1; b < active.length; b++) {
         const sb = active[b];
-        if (Math.abs(sa.x - sb.x) >= size || Math.abs(sa.y - sb.y) >= size) {
+        if (Math.abs(sa.y - sb.y) >= size) {
           continue;
         }
-        // Pixel-exact TMS9918A overlap check within visible screen bounds
-        const ox0 = Math.max(0, Math.max(sa.x, sb.x));
-        const ox1 = Math.min(MSX_WIDTH, Math.min(sa.x + size, sb.x + size));
+        if (!mode2 && Math.abs(sa.x - sb.x) >= size) {
+          continue;
+        }
+        if (mode2 && Math.abs(sa.x - sb.x) >= size + 32) {
+          continue;
+        }
+        // Pixel-exact TMS9918A / V9938 overlap check within visible screen bounds
         const oy0 = Math.max(0, Math.max(sa.y, sb.y));
         const oy1 = Math.min(visH, Math.min(sa.y + size, sb.y + size));
         for (let sy = oy0; sy < oy1; sy++) {
           const lay = sy - sa.y;
           const lby = sy - sb.y;
+          let ax = sa.x;
+          let bx = sb.x;
+          if (mode2) {
+            const rowA = Math.floor(lay / mag);
+            const rowB = Math.floor(lby / mag);
+            const cbA = this.vram[(sctBase + sa.plane * 16 + rowA) & 0x1ffff];
+            const cbB = this.vram[(sctBase + sb.plane * 16 + rowB) & 0x1ffff];
+            // V9938 Sprite Mode 2: CC (bit 6) or IC (bit 5) lines never generate collisions;
+            // when TP=0 (R#8 bit 5 = 0), color-0 lines are transparent and do not collide.
+            if ((cbA & 0x60) !== 0 || (cbB & 0x60) !== 0) continue;
+            if (!tpOpaque && ((cbA & 0x0f) === 0 || (cbB & 0x0f) === 0)) continue;
+            if ((cbA & 0x80) !== 0) ax -= 32;
+            if ((cbB & 0x80) !== 0) bx -= 32;
+          }
+          const ox0 = Math.max(0, Math.max(ax, bx));
+          const ox1 = Math.min(MSX_WIDTH, Math.min(ax + size, bx + size));
           for (let sx = ox0; sx < ox1; sx++) {
             if (
-              this.getSpritePixel(sa.sp, sx - sa.x, lay, is16, mag) &&
-              this.getSpritePixel(sb.sp, sx - sb.x, lby, is16, mag)
+              this.getSpritePixel(sa.sp, sx - ax, lay, is16, mag) &&
+              this.getSpritePixel(sb.sp, sx - bx, lby, is16, mag)
             ) {
+              this.spriteCollisionX = sx;
+              this.spriteCollisionY = sy;
               return true;
             }
           }
@@ -6949,6 +7076,9 @@ export class MsxDisplay {
     const is16 = this.spriteSize >= 2;
     const mag = this.spriteSize === 1 || this.spriteSize === 3 ? 2 : 1;
     const size = (is16 ? 16 : 8) * mag;
+    const mode2 = this.screenMode >= 4;
+    const sctBase = mode2 ? this.getSpriteColorBase() : 0;
+    const tpOpaque = (this.vdpRegs[8] & 0x20) !== 0;
 
     const sentinelY = this.getSpriteEndSentinelY();
     let maxPlane = 32;
@@ -6961,13 +7091,13 @@ export class MsxDisplay {
 
     const visH = this.screenMode >= 5 ? this.gfxHeight : MSX_HEIGHT;
     const vScroll = this.screenMode >= 5 ? (this.vdpRegs[23] & 0xff) : 0;
-    const active: Array<{ sp: SpritePlane; x: number; y: number }> = [];
+    const active: Array<{ plane: number; sp: SpritePlane; x: number; y: number }> = [];
     for (let i = 0; i < maxPlane; i++) {
       const sp = this.spritePlanes[i];
       const by = this.getEffectiveSpriteY((sp.y - vScroll) & 0xff) + 1;
       if (by >= visH || by <= -size) continue;
-      if (this.screenMode >= 4 && !this.hasMode2SpriteColor(i)) continue;
-      active.push({ sp, x: sp.ec ? sp.x - 32 : sp.x, y: by });
+      if (mode2 && !tpOpaque && !this.hasMode2SpriteColor(i)) continue;
+      active.push({ plane: i, sp, x: !mode2 && sp.ec ? sp.x - 32 : sp.x, y: by });
     }
 
     let firstY = -1;
@@ -6975,23 +7105,43 @@ export class MsxDisplay {
       const sa = active[a];
       for (let b = a + 1; b < active.length; b++) {
         const sb = active[b];
-        if (Math.abs(sa.x - sb.x) >= size || Math.abs(sa.y - sb.y) >= size) {
+        if (Math.abs(sa.y - sb.y) >= size) {
           continue;
         }
-        const ox0 = Math.max(0, Math.max(sa.x, sb.x));
-        const ox1 = Math.min(MSX_WIDTH, Math.min(sa.x + size, sb.x + size));
+        if (!mode2 && Math.abs(sa.x - sb.x) >= size) {
+          continue;
+        }
+        if (mode2 && Math.abs(sa.x - sb.x) >= size + 32) {
+          continue;
+        }
         const oy0 = Math.max(0, Math.max(sa.y, sb.y));
         const oy1 = Math.min(visH, Math.min(sa.y + size, sb.y + size));
         const limitY = firstY >= 0 ? Math.min(oy1, firstY) : oy1;
         for (let sy = oy0; sy < limitY; sy++) {
           const lay = sy - sa.y;
           const lby = sy - sb.y;
+          let ax = sa.x;
+          let bx = sb.x;
+          if (mode2) {
+            const rowA = Math.floor(lay / mag);
+            const rowB = Math.floor(lby / mag);
+            const cbA = this.vram[(sctBase + sa.plane * 16 + rowA) & 0x1ffff];
+            const cbB = this.vram[(sctBase + sb.plane * 16 + rowB) & 0x1ffff];
+            if ((cbA & 0x60) !== 0 || (cbB & 0x60) !== 0) continue;
+            if (!tpOpaque && ((cbA & 0x0f) === 0 || (cbB & 0x0f) === 0)) continue;
+            if ((cbA & 0x80) !== 0) ax -= 32;
+            if ((cbB & 0x80) !== 0) bx -= 32;
+          }
+          const ox0 = Math.max(0, Math.max(ax, bx));
+          const ox1 = Math.min(MSX_WIDTH, Math.min(ax + size, bx + size));
           for (let sx = ox0; sx < ox1; sx++) {
             if (
-              this.getSpritePixel(sa.sp, sx - sa.x, lay, is16, mag) &&
-              this.getSpritePixel(sb.sp, sx - sb.x, lby, is16, mag)
+              this.getSpritePixel(sa.sp, sx - ax, lay, is16, mag) &&
+              this.getSpritePixel(sb.sp, sx - bx, lby, is16, mag)
             ) {
               firstY = sy;
+              this.spriteCollisionX = sx;
+              this.spriteCollisionY = sy;
               break;
             }
           }
@@ -7933,6 +8083,7 @@ export class MsxDisplay {
    */
   private isUnmodifiedRomChar(code: number, patBase: number, isScreen0 = false): boolean {
     const c = code & 0xff;
+    if (this.internationalCharset && (c < 0x20 || c >= 0x80)) return false;
     if (!(c in MSX_HQ_REPLACEABLE_CHAR)) return false;
     const expected = isScreen0 ? BUILTIN_FONT_BYTES_SCREEN0 : BUILTIN_FONT_BYTES;
     const expOff = c * 8;
@@ -7944,10 +8095,16 @@ export class MsxDisplay {
     return true;
   }
 
-  private resolveHqOverlayChar(ch: string): { hqChar: string; isDakuten: boolean } | null {
-    if (!ch || ch === ' ' || ch === '\u3000') return null;
-    if (isMsx8BitChar(ch)) {
-      const msxCode = toMsxCharCode(ch);
+  private resolveHqOverlayChar(
+    ch: string,
+    forcedMsxCode: number | null = null
+  ): { hqChar: string; isDakuten: boolean } | null {
+    if (forcedMsxCode === null && (!ch || ch === ' ' || ch === '\u3000')) return null;
+    if (forcedMsxCode !== null || isMsx8BitChar(ch)) {
+      const msxCode = forcedMsxCode !== null ? forcedMsxCode & 0xff : toMsxCharCode(ch);
+      if (this.internationalCharset && (msxCode < 0x20 || msxCode >= 0x80)) {
+        return null;
+      }
       const mapped = MSX_HQ_REPLACEABLE_CHAR[msxCode];
       if (mapped === undefined) return null;
       if (this.screenMode === 0 || this.screenMode === 1) {
@@ -8970,7 +9127,7 @@ export class MsxDisplay {
           // Custom VPOKE'd PCG character or MSX graphic/box-drawing tile: draw authentic 8x8 pattern
           const dotW = cellW / 8;
           const dotH = cellH / 8;
-          const fallbackRows = !hasVramFontTable ? BUILTIN_FONT_ROWS[code] : undefined;
+          const fallbackRows = !hasVramFontTable ? this.getBuiltinFontRows(code) : undefined;
           for (let r = 0; r < 8; r++) {
             const patByte = fallbackRows
               ? fallbackRows[r]
@@ -9009,7 +9166,7 @@ export class MsxDisplay {
           const code = cell.vramCode ?? toMsxCharCode(cell.ch);
           const dotW = cellW / 8;
           const dotH = cellH / 8;
-          const fallbackRows = !hasVramFontTable ? BUILTIN_FONT_ROWS[code] : undefined;
+          const fallbackRows = !hasVramFontTable ? this.getBuiltinFontRows(code) : undefined;
           for (let r = 0; r < 8; r++) {
             const patByte = fallbackRows
               ? fallbackRows[r]
