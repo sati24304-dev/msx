@@ -270,6 +270,20 @@ const DIRECTIVE_MNEMONICS = new Set([
   '.ENDM',
   'MEND',
   'LOCAL',
+  'IF',
+  '.IF',
+  'IFDEF',
+  '.IFDEF',
+  'IFNDEF',
+  '.IFNDEF',
+  'ELSEIF',
+  '.ELSEIF',
+  'ELSIF',
+  '.ELSIF',
+  'ELSE',
+  '.ELSE',
+  'ENDIF',
+  '.ENDIF',
 ]);
 
 const ALL_KNOWN_MNEMONICS = new Set([

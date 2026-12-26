@@ -205,6 +205,20 @@ const KNOWN_MNEMONICS = new Set<string>([
   '.ENDM',
   'MEND',
   'LOCAL',
+  'IF',
+  '.IF',
+  'IFDEF',
+  '.IFDEF',
+  'IFNDEF',
+  '.IFNDEF',
+  'ELSEIF',
+  '.ELSEIF',
+  'ELSIF',
+  '.ELSIF',
+  'ELSE',
+  '.ELSE',
+  'ENDIF',
+  '.ENDIF',
 ]);
 
 // ============================================================================
@@ -511,14 +525,24 @@ function tokenizeExpr(expr: string, pc: number): ExprToken[] {
 
     // Two-character operators
     const two = expr.slice(i, i + 2);
-    if (two === '<<' || two === '>>') {
+    if (
+      two === '<<' ||
+      two === '>>' ||
+      two === '==' ||
+      two === '!=' ||
+      two === '<>' ||
+      two === '<=' ||
+      two === '>=' ||
+      two === '&&' ||
+      two === '||'
+    ) {
       tokens.push({ type: 'op', op: two });
       i += 2;
       continue;
     }
 
     // Single-character operators
-    if ('+-*/%&|^~!'.includes(ch)) {
+    if ('+-*/%&|^~!=<>'.includes(ch)) {
       tokens.push({ type: 'op', op: ch });
       i++;
       continue;
@@ -640,6 +664,36 @@ function evalExpression(
   const peek = (): ExprToken | undefined => tokens[pos];
   const consume = (): ExprToken => tokens[pos++];
 
+  const parseLogicalOr = (): number => {
+    let left = parseLogicalAnd();
+    while (true) {
+      const t = peek();
+      if (t?.type === 'op' && t.op === '||') {
+        consume();
+        const right = parseLogicalAnd();
+        left = left !== 0 || right !== 0 ? 1 : 0;
+      } else {
+        break;
+      }
+    }
+    return left;
+  };
+
+  const parseLogicalAnd = (): number => {
+    let left = parseOr();
+    while (true) {
+      const t = peek();
+      if (t?.type === 'op' && t.op === '&&') {
+        consume();
+        const right = parseOr();
+        left = left !== 0 && right !== 0 ? 1 : 0;
+      } else {
+        break;
+      }
+    }
+    return left;
+  };
+
   const parseOr = (): number => {
     let left = parseXor();
     while (true) {
@@ -669,12 +723,58 @@ function evalExpression(
   };
 
   const parseAnd = (): number => {
-    let left = parseShift();
+    let left = parseEquality();
     while (true) {
       const t = peek();
       if (t?.type === 'op' && (t.op === '&' || t.op === 'AND')) {
         consume();
-        left = left & parseShift();
+        left = left & parseEquality();
+      } else {
+        break;
+      }
+    }
+    return left;
+  };
+
+  const parseEquality = (): number => {
+    let left = parseRelational();
+    while (true) {
+      const t = peek();
+      if (t?.type === 'op' && (t.op === '==' || t.op === '=')) {
+        consume();
+        const right = parseRelational();
+        left = left === right ? 1 : 0;
+      } else if (t?.type === 'op' && (t.op === '!=' || t.op === '<>')) {
+        consume();
+        const right = parseRelational();
+        left = left !== right ? 1 : 0;
+      } else {
+        break;
+      }
+    }
+    return left;
+  };
+
+  const parseRelational = (): number => {
+    let left = parseShift();
+    while (true) {
+      const t = peek();
+      if (t?.type === 'op' && t.op === '<') {
+        consume();
+        const right = parseShift();
+        left = left < right ? 1 : 0;
+      } else if (t?.type === 'op' && t.op === '<=') {
+        consume();
+        const right = parseShift();
+        left = left <= right ? 1 : 0;
+      } else if (t?.type === 'op' && t.op === '>') {
+        consume();
+        const right = parseShift();
+        left = left > right ? 1 : 0;
+      } else if (t?.type === 'op' && t.op === '>=') {
+        consume();
+        const right = parseShift();
+        left = left >= right ? 1 : 0;
       } else {
         break;
       }
@@ -810,7 +910,7 @@ function evalExpression(
     }
     if (t.type === 'lparen') {
       consume();
-      const val = parseOr();
+      const val = parseLogicalOr();
       const closing = peek();
       if (!closing || closing.type !== 'rparen') {
         throw new Error(`閉じ括弧 ')' がありません: "${expr}"`);
@@ -820,7 +920,7 @@ function evalExpression(
     }
     if (t.type === 'lbracket') {
       consume();
-      const val = parseOr();
+      const val = parseLogicalOr();
       const closing = peek();
       if (!closing || closing.type !== 'rbracket') {
         throw new Error(`閉じ括弧 ']' がありません: "${expr}"`);
@@ -831,7 +931,7 @@ function evalExpression(
     throw new Error(`式を解釈できません: "${expr}"`);
   };
 
-  const value = parseOr();
+  const value = parseLogicalOr();
   if (pos < tokens.length) {
     throw new Error(`式の末尾に余分なトークンがあります: "${expr}"`);
   }
@@ -1412,7 +1512,6 @@ interface ParsedLine {
 
 function parseSourceLines(preprocessedLines: PreprocessedLine[]): ParsedLine[] {
   const parsed: ParsedLine[] = [];
-  let currentGlobalLabel = '';
 
   for (let i = 0; i < preprocessedLines.length; i++) {
     const entry = preprocessedLines[i];
@@ -1443,14 +1542,12 @@ function parseSourceLines(preprocessedLines: PreprocessedLine[]): ParsedLine[] {
       const rawName = eqAssign[1];
       const upperName = rawName.toUpperCase();
       if (!KNOWN_MNEMONICS.has(upperName)) {
-        const isLocal = upperName.startsWith('.') || upperName.startsWith('@@');
-        const scoped = isLocal && currentGlobalLabel ? `${currentGlobalLabel}${upperName}` : upperName;
         parsed.push({
           lineNum,
           sourceLine,
-          globalScope: currentGlobalLabel,
+          globalScope: '',
           isEqu: true,
-          equName: scoped,
+          equName: upperName,
           equExpr: eqAssign[2].trim(),
           operandsRaw: '',
         });
@@ -1462,17 +1559,12 @@ function parseSourceLines(preprocessedLines: PreprocessedLine[]): ParsedLine[] {
     let label: string | undefined;
     let isLocalLabel = false;
 
-    // 1. Colon label: `LABEL: ...` (may have multiple colon labels? handle first then loop if needed)
+    // 1. Colon label: `LABEL: ...`
     const colonMatch = rest.match(/^([A-Za-z_?.@][A-Za-z0-9_?.@]*)\s*:(.*)$/);
     if (colonMatch) {
       const rawLbl = colonMatch[1].toUpperCase();
       isLocalLabel = rawLbl.startsWith('.') || rawLbl.startsWith('@@');
-      if (!isLocalLabel) {
-        currentGlobalLabel = rawLbl;
-        label = rawLbl;
-      } else {
-        label = currentGlobalLabel ? `${currentGlobalLabel}${rawLbl}` : rawLbl;
-      }
+      label = rawLbl;
       rest = colonMatch[2].trim();
     } else if (!/^\s/.test(noComment) && !hadLineNumber) {
       // 2. Column-0 label without colon: e.g. `LOOP LD A, 1` or `DATA DB 1, 2`
@@ -1481,12 +1573,7 @@ function parseSourceLines(preprocessedLines: PreprocessedLine[]): ParsedLine[] {
         const word = firstWordMatch[1].toUpperCase();
         if (!KNOWN_MNEMONICS.has(word)) {
           isLocalLabel = word.startsWith('.') || word.startsWith('@@');
-          if (!isLocalLabel) {
-            currentGlobalLabel = word;
-            label = word;
-          } else {
-            label = currentGlobalLabel ? `${currentGlobalLabel}${word}` : word;
-          }
+          label = word;
           rest = (firstWordMatch[2] ?? '').trim();
         }
       }
@@ -1499,12 +1586,7 @@ function parseSourceLines(preprocessedLines: PreprocessedLine[]): ParsedLine[] {
         const word2 = twoWordMatch[2].toUpperCase();
         if (!KNOWN_MNEMONICS.has(word1) && KNOWN_MNEMONICS.has(word2)) {
           isLocalLabel = word1.startsWith('.') || word1.startsWith('@@');
-          if (!isLocalLabel) {
-            currentGlobalLabel = word1;
-            label = word1;
-          } else {
-            label = currentGlobalLabel ? `${currentGlobalLabel}${word1}` : word1;
-          }
+          label = word1;
           rest = twoWordMatch[3] ? `${twoWordMatch[2]} ${twoWordMatch[3]}`.trim() : twoWordMatch[2];
         }
       }
@@ -1516,7 +1598,7 @@ function parseSourceLines(preprocessedLines: PreprocessedLine[]): ParsedLine[] {
         sourceLine,
         label,
         isLocalLabel,
-        globalScope: currentGlobalLabel,
+        globalScope: '',
         operandsRaw: '',
       });
       continue;
@@ -1529,7 +1611,7 @@ function parseSourceLines(preprocessedLines: PreprocessedLine[]): ParsedLine[] {
         sourceLine,
         label,
         isLocalLabel,
-        globalScope: currentGlobalLabel,
+        globalScope: '',
         mnemonic: rest.toUpperCase(),
         operandsRaw: '',
       });
@@ -1541,7 +1623,7 @@ function parseSourceLines(preprocessedLines: PreprocessedLine[]): ParsedLine[] {
       sourceLine,
       label,
       isLocalLabel,
-      globalScope: currentGlobalLabel,
+      globalScope: '',
       mnemonic: opMatch[1].toUpperCase(),
       operandsRaw: (opMatch[2] ?? '').trim(),
     });
@@ -2025,16 +2107,193 @@ export function assembleZ80(source: string): AssembleResult {
   const isSpaceDir = (m: string): boolean =>
     m === 'DS' || m === '.DS' || m === 'DEFS' || m === 'RMEM' || m === 'BLOCK' || m === 'SPACE';
 
-  // ---- Pass 1: Collect Labels & Constants, Verify Structure ----
+  // ---- Pass 1: Collect Labels & Constants, Evaluate Conditional Assembly, Verify Structure ----
+  interface CondFrame {
+    parentActive: boolean;
+    condMet: boolean;
+    branchActive: boolean;
+    seenElse: boolean;
+    lineNum: number;
+    sourceLine: string;
+  }
+
   let pc = DEFAULT_ORG;
   let orgExplicit = false;
   let firstAddr: number | null = null;
   let explicitExecAddr: number | null = null;
+  let currentGlobalLabel = '';
+  const condStack: CondFrame[] = [];
+  const activeLines: ParsedLine[] = [];
+
+  const isCondActive = (): boolean =>
+    condStack.length === 0 || condStack[condStack.length - 1].branchActive;
+
+  const isIfDir = (m: string): boolean => m === 'IF' || m === '.IF';
+  const isIfDefDir = (m: string): boolean => m === 'IFDEF' || m === '.IFDEF';
+  const isIfNDefDir = (m: string): boolean => m === 'IFNDEF' || m === '.IFNDEF';
+  const isElseIfDir = (m: string): boolean =>
+    m === 'ELSEIF' || m === '.ELSEIF' || m === 'ELSIF' || m === '.ELSIF';
+  const isElseDir = (m: string): boolean => m === 'ELSE' || m === '.ELSE';
+  const isEndIfDir = (m: string): boolean => m === 'ENDIF' || m === '.ENDIF';
+
+  const evalCondExpr = (line: ParsedLine, directiveName: string): boolean => {
+    const expr = line.operandsRaw.trim();
+    if (!expr) {
+      errors.push({
+        line: line.lineNum,
+        message: `${directiveName} に条件式が指定されていません`,
+        sourceLine: line.sourceLine,
+      });
+      return false;
+    }
+    try {
+      const res = evalExpression(expr, symbols, pc, currentGlobalLabel);
+      if (res.unresolved) {
+        errors.push({
+          line: line.lineNum,
+          message: `${directiveName} の条件式に未定義シンボルがあります: ${res.missingSymbol ?? expr}`,
+          sourceLine: line.sourceLine,
+        });
+        return false;
+      }
+      return res.value !== 0;
+    } catch (err) {
+      errors.push({
+        line: line.lineNum,
+        message: err instanceof Error ? err.message : String(err),
+        sourceLine: line.sourceLine,
+      });
+      return false;
+    }
+  };
 
   for (const line of lines) {
+    const m = line.mnemonic;
+
+    // Conditional assembly directives must be tracked even when inactive (for nesting depth)
+    if (m && (isIfDir(m) || isIfDefDir(m) || isIfNDefDir(m))) {
+      const parentActive = isCondActive();
+      if (!parentActive) {
+        condStack.push({
+          parentActive: false,
+          condMet: true,
+          branchActive: false,
+          seenElse: false,
+          lineNum: line.lineNum,
+          sourceLine: line.sourceLine,
+        });
+        continue;
+      }
+
+      let truthy = false;
+      if (isIfDir(m)) {
+        truthy = evalCondExpr(line, m);
+      } else {
+        const symRaw = line.operandsRaw.trim();
+        if (!symRaw) {
+          errors.push({
+            line: line.lineNum,
+            message: `${m} にシンボル名が指定されていません`,
+            sourceLine: line.sourceLine,
+          });
+        } else {
+          const symUpper = symRaw.toUpperCase();
+          const scoped = resolveSymbolName(symUpper, currentGlobalLabel);
+          const isDefined = symbols.has(scoped) || symbols.has(symUpper);
+          truthy = isIfDefDir(m) ? isDefined : !isDefined;
+        }
+      }
+
+      condStack.push({
+        parentActive: true,
+        condMet: truthy,
+        branchActive: truthy,
+        seenElse: false,
+        lineNum: line.lineNum,
+        sourceLine: line.sourceLine,
+      });
+      continue;
+    }
+
+    if (m && isElseIfDir(m)) {
+      if (condStack.length === 0) {
+        errors.push({
+          line: line.lineNum,
+          message: `対応する IF のない ${m} です`,
+          sourceLine: line.sourceLine,
+        });
+        continue;
+      }
+      const top = condStack[condStack.length - 1];
+      if (top.seenElse) {
+        errors.push({
+          line: line.lineNum,
+          message: `ELSE の後に ${m} は記述できません`,
+          sourceLine: line.sourceLine,
+        });
+        continue;
+      }
+      if (!top.parentActive || top.condMet) {
+        top.branchActive = false;
+      } else {
+        const truthy = evalCondExpr(line, m);
+        top.condMet = truthy;
+        top.branchActive = truthy;
+      }
+      continue;
+    }
+
+    if (m && isElseDir(m)) {
+      if (condStack.length === 0) {
+        errors.push({
+          line: line.lineNum,
+          message: `対応する IF のない ${m} です`,
+          sourceLine: line.sourceLine,
+        });
+        continue;
+      }
+      const top = condStack[condStack.length - 1];
+      if (top.seenElse) {
+        errors.push({
+          line: line.lineNum,
+          message: '同じ IF ブロック内に複数の ELSE があります',
+          sourceLine: line.sourceLine,
+        });
+        continue;
+      }
+      top.seenElse = true;
+      top.branchActive = top.parentActive && !top.condMet;
+      if (top.branchActive) {
+        top.condMet = true;
+      }
+      continue;
+    }
+
+    if (m && isEndIfDir(m)) {
+      if (condStack.length === 0) {
+        errors.push({
+          line: line.lineNum,
+          message: `対応する IF のない ${m} です`,
+          sourceLine: line.sourceLine,
+        });
+        continue;
+      }
+      condStack.pop();
+      continue;
+    }
+
+    // Skip all lines inside inactive conditional blocks
+    if (!isCondActive()) {
+      continue;
+    }
+
     if (line.isEqu && line.equName && line.equExpr !== undefined) {
+      const isLocalEqu = line.equName.startsWith('.') || line.equName.startsWith('@@');
+      const scopedEquName =
+        isLocalEqu && currentGlobalLabel ? `${currentGlobalLabel}${line.equName}` : line.equName;
+      line.globalScope = currentGlobalLabel;
       try {
-        const res = evalExpression(line.equExpr, symbols, pc, line.globalScope);
+        const res = evalExpression(line.equExpr, symbols, pc, currentGlobalLabel);
         if (res.unresolved) {
           errors.push({
             line: line.lineNum,
@@ -2042,7 +2301,7 @@ export function assembleZ80(source: string): AssembleResult {
             sourceLine: line.sourceLine,
           });
         } else {
-          symbols.set(line.equName, res.value);
+          symbols.set(scopedEquName, res.value);
         }
       } catch (err) {
         errors.push({
@@ -2055,18 +2314,28 @@ export function assembleZ80(source: string): AssembleResult {
     }
 
     if (line.label) {
-      if (symbols.has(line.label)) {
+      const isLocal = Boolean(line.isLocalLabel);
+      let scopedLabel: string;
+      if (!isLocal) {
+        currentGlobalLabel = line.label;
+        scopedLabel = line.label;
+      } else {
+        scopedLabel = currentGlobalLabel ? `${currentGlobalLabel}${line.label}` : line.label;
+      }
+      if (symbols.has(scopedLabel)) {
         errors.push({
           line: line.lineNum,
-          message: `ラベルが重複しています: ${line.label}`,
+          message: `ラベルが重複しています: ${scopedLabel}`,
           sourceLine: line.sourceLine,
         });
       } else {
-        symbols.set(line.label, pc);
+        symbols.set(scopedLabel, pc);
       }
     }
 
-    const m = line.mnemonic;
+    line.globalScope = currentGlobalLabel;
+    activeLines.push(line);
+
     if (!m) continue;
 
     if (m === 'ORG' || m === '.ORG') {
@@ -2194,6 +2463,14 @@ export function assembleZ80(source: string): AssembleResult {
     }
   }
 
+  for (const unclosed of condStack) {
+    errors.push({
+      line: unclosed.lineNum,
+      message: 'IF が ENDIF で閉じられていません',
+      sourceLine: unclosed.sourceLine,
+    });
+  }
+
   if (errors.length > 0) {
     return {
       ok: false,
@@ -2232,7 +2509,7 @@ export function assembleZ80(source: string): AssembleResult {
     pc = (pc + bytes.length) & 0xffff;
   };
 
-  for (const line of lines) {
+  for (const line of activeLines) {
     if (line.isEqu) continue;
     const m = line.mnemonic;
     if (!m) continue;
